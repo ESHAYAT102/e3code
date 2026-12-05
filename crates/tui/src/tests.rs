@@ -347,6 +347,8 @@ fn control_shift_s_settles_instead_of_stashing() {
                 ..
             })
         ));
+        // The draft stays with the thread that was settled.
+        app.select("a".into());
         assert_eq!(app.editor.text(), "keep me");
     }
 }
@@ -1004,6 +1006,22 @@ fn deleting_the_open_thread_closes_it() {
     }));
     delete(&mut app, "b");
     assert!(app.selected.is_none() && app.pending.is_some());
+}
+
+#[test]
+fn settling_the_open_thread_closes_it() {
+    let (mut app, _commands) = sample();
+    app.event(Event::Sidebar(Sidebar {
+        active: vec![thread("a", "One", false), thread("b", "Two", false)],
+        settled: vec![thread("s", "Done", true)],
+        ..Default::default()
+    }));
+    screen(&mut app, &mut large());
+    app.config.settled_open = true;
+    app.select("b".into());
+    app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    // The settled thread below is passed over.
+    assert_eq!(app.selected.as_deref(), Some("a"));
 }
 
 #[test]

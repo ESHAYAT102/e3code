@@ -765,18 +765,26 @@ impl App {
         self.select(id);
     }
 
-    /// Closes a thread that is going away, in favour of its neighbour in the sidebar.
+    /// Closes a settled or deleted thread, in favour of its nearest unfinished neighbour.
     pub(crate) fn leave_thread(&mut self, id: &str) {
         if self.current().is_none_or(|t| t.id != id) {
             return;
         }
         let project = self.current().map(|t| t.project_id.clone());
         let ids = self.listed_ids();
-        let next = match ids.iter().position(|other| other == id) {
-            Some(at) => ids.get(at + 1).or_else(|| ids.get(at.checked_sub(1)?)),
-            None => ids.first(),
-        };
-        match next.cloned() {
+        let at = ids.iter().position(|other| other == id).unwrap_or(0);
+        let (before, after) = ids.split_at(at);
+        let next = after
+            .iter()
+            .chain(before.iter().rev())
+            .find(|other| {
+                *other != id
+                    && self
+                        .summary(other)
+                        .is_some_and(|t| !t.settled && t.snoozed_until.is_none())
+            })
+            .cloned();
+        match next {
             Some(next) => self.select(next),
             None => self.new_thread(project),
         }
@@ -1865,6 +1873,11 @@ impl App {
     }
 
     pub fn thread_action(&mut self, thread_id: String, action: ThreadAction) {
+        let leaving = matches!(action, ThreadAction::Settle | ThreadAction::Delete)
+            .then(|| thread_id.clone());
         self.send(Command::Thread { thread_id, action });
+        if let Some(id) = leaving {
+            self.leave_thread(&id);
+        }
     }
 }
