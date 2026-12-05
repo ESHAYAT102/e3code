@@ -902,14 +902,18 @@ impl Engine {
 }
 
 fn update_stash(path: &std::path::Path, command: Command) -> Result<Vec<StashEntry>, &'static str> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let lock = std::fs::OpenOptions::new()
+    let lock = crate::private_fs::options()
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path.with_extension("lock"))
+        .and_then(|file| {
+            if crate::private_fs::regular_file(&file.metadata()?) {
+                Ok(file)
+            } else {
+                Err(std::io::Error::other("Expected a private regular file"))
+            }
+        })
         .map_err(|_| "Could not open the stash lock")?;
     lock.try_lock()
         .map_err(|_| "The stash is being changed by another client. Try again.")?;

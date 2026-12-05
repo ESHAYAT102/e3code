@@ -22,3 +22,6 @@ uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Threading"] }

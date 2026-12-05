@@ -673,7 +673,7 @@ impl App {
                 }
             }
             Act::Copy(text) => {
-                self.clipboard = Some(crate::text::osc52(&text));
+                self.clipboard = Some(text);
                 self.notify("Copied.", false);
             }
             Act::RunCode(command) => self.run_in_terminal(command),

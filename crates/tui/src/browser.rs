@@ -42,7 +42,7 @@ enum Target {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    std::env::home_dir()
 }
 
 /// Folders first, each group by name.

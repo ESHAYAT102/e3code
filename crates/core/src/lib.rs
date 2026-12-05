@@ -7,6 +7,7 @@ mod citations;
 mod client;
 mod hub;
 mod operations;
+mod private_fs;
 mod rpc;
 mod server;
 mod ssh;

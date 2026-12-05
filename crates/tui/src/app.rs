@@ -511,7 +511,7 @@ pub struct App {
     pub quit: bool,
     /// A directory the main loop should open a shell in.
     pub shell: Option<PathBuf>,
-    /// Bytes the main loop should write to the terminal (clipboard).
+    /// Text the main loop should copy to the clipboard.
     pub clipboard: Option<String>,
     /// The main loop should read the system clipboard.
     pub paste_requested: bool,

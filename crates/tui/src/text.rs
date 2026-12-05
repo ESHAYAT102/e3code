@@ -174,6 +174,7 @@ pub fn tokens(count: u64) -> String {
 }
 
 /// OSC 52 puts text on the clipboard of whichever machine runs the terminal.
+#[cfg(any(unix, test))]
 pub fn osc52(text: &str) -> String {
     format!("\u{1b}]52;c;{}\u{7}", base64(text))
 }

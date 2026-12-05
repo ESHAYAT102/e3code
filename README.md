@@ -22,6 +22,18 @@ From a checkout:
 ./scripts/install.sh
 ```
 
+Windows PowerShell:
+
+```powershell
+irm https://get.eshayat.com/e3code/scripts/install.ps1 | iex
+```
+
+From a Windows checkout, run `.\scripts\install.ps1` in PowerShell. The installer uses Git and Rust
+1.89 or newer and offers to install either with winget if missing. The default Rust MSVC toolchain
+also requires Visual Studio Build Tools with the **Desktop development with C++** workload.
+The installer adds `$HOME\.local\bin` (or `$env:XDG_BIN_HOME`) to your user PATH and installs
+`e3code.exe` there. Use Windows Terminal.
+
 Linux is what e3code is developed on. macOS is untested, and pasting images does not work there yet.
 
 ## Update
@@ -46,6 +58,8 @@ Remove those too:
 curl -fsSL https://get.eshayat.com/e3code/scripts/uninstall.sh | sh -s -- --purge
 ```
 
+On Windows, remove `e3code.exe` from the install directory.
+
 T3 Code and your threads in `~/.t3` are never touched.
 
 ## Run
@@ -69,6 +83,13 @@ While that server runs, the desktop app cannot open the same data. To use the ap
 
 ```sh
 kill "$(jq .pid ~/.t3/userdata/server-runtime.json)"
+```
+
+Windows PowerShell:
+
+```powershell
+$runtime = Get-Content "$HOME\.t3\userdata\server-runtime.json" -Raw | ConvertFrom-Json
+Stop-Process -Id $runtime.pid
 ```
 
 ### Several machines

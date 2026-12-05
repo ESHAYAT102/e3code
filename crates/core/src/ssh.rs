@@ -245,9 +245,11 @@ mod tests {
     fn scripts_survive_single_quoting_and_hosts_cannot_be_options() {
         for script in [SETUP, SERVER, PAIR] {
             assert!(!script.contains('\''), "{script}");
+            #[cfg(unix)]
             let parsed = std::process::Command::new("sh")
                 .args(["-n", "-c", &format!("{SETUP}{script}")])
                 .status();
+            #[cfg(unix)]
             assert!(parsed.is_ok_and(|status| status.success()), "{script}");
         }
         assert!(valid_host("me@box") && valid_host("my-alias"));

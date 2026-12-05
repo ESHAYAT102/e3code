@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Run with `cargo test -p e3-core --test server -- --ignored`.
 //! Requires T3 Code, Git, and Python 3. Uses a free loopback port, private temporary state,
 //! a disposable Git repository, and an offline Codex fixture.

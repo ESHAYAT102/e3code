@@ -1,11 +1,11 @@
 use crate::auth::{Descriptor, fail, read_descriptor, validate_origin};
+use crate::private_fs;
 use crate::{ConnectError, Options};
 use reqwest::Client;
 use serde::Deserialize;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -20,7 +20,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 #[derive(Deserialize)]
 struct Runtime {
     version: u32,
-    pid: libc::pid_t,
+    pid: u32,
     origin: String,
 }
 
@@ -98,12 +98,9 @@ impl LocalServer {
             return Ok(server);
         }
 
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.base_dir)
+        private_fs::create_dir(&self.base_dir)
             .map_err(|_| fail("Could not create the T3 Code data directory"))?;
-        let lock = private_file(&self.base_dir.join(".e3code-start.lock"))
+        let lock = private_file(&self.base_dir.join(".e3code-start.lock"), false)
             .map_err(|_| fail("Could not open the T3 Code startup lock"))?;
         // This lock serializes e3code launch attempts. T3 keeps its own lifetime ownership lock,
         // including when a desktop app, service, or other CLI starts at the same time.
@@ -163,7 +160,12 @@ impl LocalServer {
     }
 
     fn cli(&self) -> Command {
+        #[cfg(unix)]
         let mut command = Command::new("t3");
+        #[cfg(windows)]
+        let mut command = Command::new(windows_cli());
+        #[cfg(windows)]
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         command
             .stdin(Stdio::null())
             .env_remove("VITE_DEV_SERVER_URL")
@@ -178,7 +180,7 @@ impl LocalServer {
             .port()
             .to_string();
         let output =
-            private_file(log).map_err(|_| fail("Could not open the T3 Code server log"))?;
+            private_file(log, true).map_err(|_| fail("Could not open the T3 Code server log"))?;
         let errors = output
             .try_clone()
             .map_err(|_| fail("Could not open the T3 Code server log"))?;
@@ -204,6 +206,7 @@ impl LocalServer {
             .args(["--log-level", "info"])
             .stdout(output)
             .stderr(errors);
+        #[cfg(unix)]
         // SAFETY: setsid is async-signal-safe and the closure does not allocate or access parent state.
         unsafe {
             command.pre_exec(|| {
@@ -243,27 +246,62 @@ impl LocalServer {
     }
 }
 
-fn private_file(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .append(true)
+fn private_file(path: &Path, append: bool) -> io::Result<File> {
+    let file = private_fs::options()
+        .write(true)
+        .append(append)
         .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .truncate(false)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
-        return Err(io::Error::other(
-            "Expected a regular file with permissions 0600",
-        ));
+    if !private_fs::regular_file(&meta) {
+        return Err(io::Error::other("Expected a private regular file"));
     }
     Ok(file)
 }
 
-fn process_exists(pid: libc::pid_t) -> bool {
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
     // Signal 0 checks existence and does not signal the process.
     pid > 0
         && (unsafe { libc::kill(pid, 0) } == 0
             || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: the handle is checked before use and closed after the nonblocking wait.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        alive
+    }
+}
+
+#[cfg(windows)]
+fn windows_cli() -> PathBuf {
+    // The upstream PowerShell installer publishes a t3.cmd shim on PATH.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|directory| directory.is_absolute())
+        .flat_map(|directory| ["t3.exe", "t3.cmd"].map(|name| directory.join(name)))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("t3.exe"))
 }
 
 fn cli_error(error: io::Error) -> ConnectError {

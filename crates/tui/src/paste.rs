@@ -1,10 +1,12 @@
-//! Reads the clipboard of the machine e3code runs on, through wl-paste or xclip.
+//! Reads the clipboard of the machine e3code runs on, using platform clipboard tools.
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The image types T3 Code accepts, in order of preference.
+#[cfg(unix)]
 const IMAGES: [(&str, &str); 4] = [
     ("image/png", "png"),
     ("image/jpeg", "jpg"),
@@ -16,6 +18,35 @@ pub enum Clip {
     /// A temporary copy of the image. Whoever uploads it deletes it.
     Image(PathBuf),
     Text(String),
+}
+
+#[cfg(unix)]
+pub fn copy(text: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(crate::text::osc52(text).as_bytes())?;
+    stdout.flush()
+}
+
+#[cfg(windows)]
+pub fn copy(text: &str) -> std::io::Result<()> {
+    let mut child = Command::new("clip.exe")
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    // The BOM tells clip.exe to read UTF-16LE instead of the console code page.
+    let bytes: Vec<_> = std::iter::once(0xfeff)
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let written = child.stdin.take().unwrap().write_all(&bytes);
+    let status = child.wait()?;
+    written?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "clip.exe exited with {status}"
+        )))
+    }
 }
 
 fn output(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -30,6 +61,7 @@ fn output(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(unix)]
 pub fn read() -> Result<Clip, String> {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let types = if wayland {
@@ -55,24 +87,61 @@ pub fn read() -> Result<Clip, String> {
     Ok(Clip::Text(String::from_utf8_lossy(&text).into_owned()))
 }
 
-/// Writes a file only this user can read, alone in a new folder so that it can be
-/// given any name.
+#[cfg(windows)]
+pub fn read() -> Result<Clip, String> {
+    let bytes = output(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-STA",
+            "-Command",
+            r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$stdout = [Console]::OpenStandardOutput()
+$image = [System.Windows.Forms.Clipboard]::GetImage()
+if ($null -ne $image) {
+    $stdout.WriteByte(1)
+    $png = New-Object IO.MemoryStream
+    $image.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+    $png.Position = 0
+    $png.CopyTo($stdout)
+    $png.Dispose()
+    $image.Dispose()
+} else {
+    $stdout.WriteByte(0)
+    $text = [Text.Encoding]::UTF8.GetBytes([System.Windows.Forms.Clipboard]::GetText())
+    $stdout.Write($text, 0, $text.Length)
+}
+$stdout.Flush()
+"#,
+        ],
+    )?;
+    match bytes.split_first() {
+        Some((1, png)) => save(png, "png").map(Clip::Image),
+        Some((0, text)) => Ok(Clip::Text(String::from_utf8_lossy(text).into_owned())),
+        _ => Err("Could not read the Windows clipboard.".into()),
+    }
+}
+
+/// Writes the image in its own temporary directory.
 fn save(bytes: &[u8], extension: &str) -> Result<PathBuf, String> {
     let directory = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join(format!("e3code-paste-{}", crate::app::now_ms()));
     let path = directory.join(format!("image.{extension}"));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&directory)
-        .and_then(|()| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-        })
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    let created = {
+        options.mode(0o600);
+        std::fs::DirBuilder::new().mode(0o700).create(&directory)
+    };
+    #[cfg(windows)]
+    let created = std::fs::create_dir(&directory);
+    created
+        .and_then(|()| options.open(&path))
         .and_then(|mut file| file.write_all(bytes))
         .map_err(|error| format!("Could not save the pasted image: {error}"))?;
     Ok(path)

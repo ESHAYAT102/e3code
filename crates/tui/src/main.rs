@@ -23,9 +23,12 @@ mod view;
 
 use e3_core::{ConnectError, Options};
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+};
+#[cfg(unix)]
+use ratatui::crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use std::io::{IsTerminal, Write};
@@ -43,8 +46,6 @@ For a remote server, create a pairing link in T3 Code under Settings → Sharing
 To work with several machines at once, open the palette (ctrl+k) → Machines.
 Themes: built in, or add TOML files to ~/.config/e3code/themes/.";
 
-const INSTALLER: &str = "https://get.eshayat.com/e3code/scripts/install.sh";
-
 /// Runs the latest install script over this copy of e3code.
 fn update() -> Result<(), String> {
     let program = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -52,12 +53,24 @@ fn update() -> Result<(), String> {
         .parent()
         .ok_or("Cannot tell where e3code is installed.")?;
     // The whole script is downloaded before any of it runs.
-    let status = std::process::Command::new("sh")
+    #[cfg(unix)]
+    let mut installer = std::process::Command::new("sh");
+    #[cfg(unix)]
+    installer
         .args([
             "-c",
             r#"script=$(curl -fsSL "$1") && printf '%s\n' "$script" | sh"#,
         ])
-        .args(["sh", INSTALLER])
+        .args(["sh", "https://get.eshayat.com/e3code/scripts/install.sh"]);
+    #[cfg(windows)]
+    let mut installer = std::process::Command::new("powershell.exe");
+    #[cfg(windows)]
+    installer.args([
+        "-NoProfile",
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; irm https://get.eshayat.com/e3code/scripts/install.ps1 | iex",
+    ]);
+    let status = installer
         .env("XDG_BIN_HOME", directory)
         .status()
         .map_err(|e| format!("Update failed: {e}"))?;
@@ -115,9 +128,10 @@ fn describe(error: ConnectError) -> String {
 
 fn enter() -> std::io::Result<ratatui::DefaultTerminal> {
     let terminal = ratatui::try_init()?;
+    execute!(std::io::stdout(), EnableMouseCapture)?;
+    #[cfg(unix)]
     execute!(
         std::io::stdout(),
-        EnableMouseCapture,
         EnableBracketedPaste,
         // Tells ctrl+shift+s from ctrl+s. Terminals without the protocol ignore it.
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
@@ -126,10 +140,11 @@ fn enter() -> std::io::Result<ratatui::DefaultTerminal> {
 }
 
 fn leave() {
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    #[cfg(unix)]
     let _ = execute!(
         std::io::stdout(),
         PopKeyboardEnhancementFlags,
-        DisableMouseCapture,
         DisableBracketedPaste
     );
     ratatui::restore();
@@ -139,7 +154,10 @@ fn leave() {
 fn shell(cwd: &Path) -> std::io::Result<()> {
     leave();
     println!("Shell in {} · exit to return to e3code", cwd.display());
+    #[cfg(unix)]
     let program = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+    #[cfg(windows)]
+    let program = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
     std::process::Command::new(program)
         .current_dir(cwd)
         .status()
@@ -206,10 +224,10 @@ fn run(client: e3_core::Client, mut herdr: Option<herdr::Herdr>) -> std::io::Res
                 }
             }
         }
-        if let Some(sequence) = app.clipboard.take() {
-            let mut out = std::io::stdout();
-            out.write_all(sequence.as_bytes())?;
-            out.flush()?;
+        if let Some(text) = app.clipboard.take()
+            && let Err(error) = paste::copy(&text)
+        {
+            app.notify(format!("Could not copy to the clipboard: {error}"), true);
         }
         // A slow clipboard owner must not freeze the screen.
         if std::mem::take(&mut app.paste_requested) {

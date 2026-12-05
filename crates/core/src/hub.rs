@@ -104,7 +104,7 @@ pub fn connect_hub(
     let directory = options
         .directory
         .clone()
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".e3code")));
+        .or_else(|| std::env::home_dir().map(|home| home.join(".e3code")));
     let file = directory.map(|directory| directory.join(FILE));
     let (commands, receive) = mpsc::channel();
     let (events, emitted) = mpsc::channel();

@@ -140,9 +140,7 @@ fn builtin(name: &str, colors: &[&str; 13]) -> Theme {
 pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-        })
+        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".config"))
         .join("e3code")
 }
 

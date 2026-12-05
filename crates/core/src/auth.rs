@@ -1,3 +1,4 @@
+use crate::private_fs;
 use crate::server::LocalServer;
 use crate::ssh::{self, Tunnel};
 use crate::{ConnectError, Options};
@@ -5,9 +6,8 @@ use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,15 +32,10 @@ pub(crate) fn iso(value: i64) -> Result<String, String> {
 }
 
 pub(crate) fn read_private<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let file = private_fs::options().read(true).open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
-        return Err(io::Error::other(
-            "Expected a regular file with permissions 0600",
-        ));
+    if !private_fs::regular_file(&meta) {
+        return Err(io::Error::other("Expected a private regular file"));
     }
     Ok(serde_json::from_reader(file)?)
 }
@@ -223,7 +218,7 @@ fn credential_path(directory: &Path, key: &str) -> PathBuf {
 
 impl Auth {
     pub async fn prepare(options: &Options, status: impl Fn(&str)) -> Result<Self, ConnectError> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = std::env::home_dir();
         let (link_origin, pair) = options
             .pair
             .as_deref()
@@ -277,15 +272,14 @@ impl Auth {
             .clone()
             .or_else(|| home.map(|home| home.join(".e3code")))
             .ok_or_else(|| fail("Cannot locate the credential directory"))?;
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)
+        private_fs::create_dir(&directory)
             .map_err(|_| fail("Could not create credential directory"))?;
         let meta = fs::symlink_metadata(&directory)
             .map_err(|_| fail("Could not read credential directory"))?;
-        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
-            return Err(fail("The credential directory must be private (0700)"));
+        if !private_fs::directory(&meta) {
+            return Err(fail(
+                "The credential directory must be private and must not be a link",
+            ));
         }
 
         let is_local = local.is_some();
