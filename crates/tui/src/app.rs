@@ -96,6 +96,8 @@ pub enum Act {
     ChooseTerminal(String),
     CloseTerminal(String),
     AddProject,
+    /// Types a code block's commands into the thread's terminal and runs them.
+    RunCode(String),
     /// The machines e3code works with.
     Environments,
     EnvironmentMenu(String),

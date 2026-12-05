@@ -76,6 +76,7 @@ To add a project on another machine, choose **Add project** and pick the machine
 
 - Sidebar with pinned, snoozed and settled threads, and a project menu
 - Under 100 columns, the thread list and the chat each take the full window, with a back button in the chat
+- Copy and Run buttons on code blocks; Run types shell commands into the thread's terminal
 - Right-click menus, message queue, steering, approvals and questions
 - Cite, reply to and fork from responses
 - Terminals under the chat, the same server-side shells as the app

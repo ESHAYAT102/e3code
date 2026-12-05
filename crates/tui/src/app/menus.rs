@@ -676,6 +676,7 @@ impl App {
                 self.clipboard = Some(crate::text::osc52(&text));
                 self.notify("Copied.", false);
             }
+            Act::RunCode(command) => self.run_in_terminal(command),
             Act::CopyResponse(id) => {
                 if let Some((_, text)) = self.response(&id) {
                     let text = text.to_string();

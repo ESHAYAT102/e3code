@@ -49,7 +49,45 @@ impl Out {
     }
 }
 
+/// A code block and the buttons on its top edge.
+pub struct Code {
+    /// The line of the rendered text the buttons are on.
+    pub line: usize,
+    pub text: String,
+    /// Where each button starts and how wide it is.
+    pub copy: (u16, u16),
+    /// Only blocks that read as shell commands can be run.
+    pub run: Option<(u16, u16)>,
+    pub command: Option<String>,
+}
+
+const COPY: &str = " ⧉ Copy ";
+const RUN: &str = " ▷ Run ";
+
+/// The commands in a block of this language, if it is one a shell takes.
+fn command(language: &str, text: &str) -> Option<String> {
+    let language = language.split_whitespace().next().unwrap_or("");
+    let text = text.trim_end();
+    let run = match language {
+        "" | "bash" | "sh" | "shell" | "zsh" | "fish" => text.to_string(),
+        // A console session: only the lines behind a prompt were typed.
+        "console" | "shellsession" => {
+            let typed: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("$ ")).collect();
+            typed.join("\n")
+        }
+        _ => return None,
+    };
+    (!run.trim().is_empty()).then_some(run)
+}
+
 pub fn render(source: &str, max: usize, theme: &Theme) -> Vec<Line<'static>> {
+    render_code(source, max, theme).0
+}
+
+/// `render`, also saying where the code blocks are.
+pub fn render_code(source: &str, max: usize, theme: &Theme) -> (Vec<Line<'static>>, Vec<Code>) {
+    let mut blocks = Vec::new();
+    let mut open: Option<(usize, String)> = None;
     let source = sanitize(source);
     let mut out = Out::default();
     let mut style = vec![theme.text()];
@@ -97,6 +135,7 @@ pub fn render(source: &str, max: usize, theme: &Theme) -> Vec<Line<'static>> {
                         CodeBlockKind::Fenced(name) => name.to_string(),
                         CodeBlockKind::Indented => String::new(),
                     };
+                    open = Some((out.lines.len(), language.clone()));
                     out.lines
                         .push(Line::styled(format!("╭─ {language}"), theme.faint()));
                     code = Some(String::new());
@@ -140,7 +179,37 @@ pub fn render(source: &str, max: usize, theme: &Theme) -> Vec<Line<'static>> {
                 }
                 TagEnd::Item | TagEnd::TableHead | TagEnd::TableRow => out.flush(max, theme),
                 TagEnd::CodeBlock => {
-                    for line in code.take().unwrap_or_default().lines() {
+                    let text = code.take().unwrap_or_default();
+                    if let Some((line, language)) = open.take() {
+                        let run = command(&language, &text);
+                        let name = truncate(&language, max.saturating_sub(24));
+                        let head = if name.is_empty() {
+                            "╭─".to_string()
+                        } else {
+                            format!("╭─ {name}")
+                        };
+                        let at = width(&head) as u16 + 2;
+                        let copy = (at, width(COPY) as u16);
+                        let run_at = run.as_ref().map(|_| (at + copy.1 + 1, width(RUN) as u16));
+                        let mut spans = vec![
+                            Span::styled(head, theme.faint()),
+                            Span::raw("  "),
+                            Span::styled(COPY, theme.muted()),
+                        ];
+                        if run_at.is_some() {
+                            spans.push(Span::raw(" "));
+                            spans.push(Span::styled(RUN, theme.accent()));
+                        }
+                        out.lines[line] = Line::from(spans);
+                        blocks.push(Code {
+                            line,
+                            text: text.trim_end_matches('\n').to_string(),
+                            copy,
+                            run: run_at,
+                            command: run,
+                        });
+                    }
+                    for line in text.lines() {
                         out.lines.push(Line::from(vec![
                             Span::styled("│ ", theme.faint()),
                             Span::styled(
@@ -180,7 +249,7 @@ pub fn render(source: &str, max: usize, theme: &Theme) -> Vec<Line<'static>> {
     while out.lines.last().is_some_and(|l| l.width() == 0) {
         out.lines.pop();
     }
-    out.lines
+    (out.lines, blocks)
 }
 
 #[cfg(test)]
@@ -194,7 +263,7 @@ mod tests {
             .iter()
             .map(|l| l.to_string())
             .collect();
-        for expected in ["T", "• a", "• b", "╭─ rs", "│ x", "▎ q"] {
+        for expected in ["T", "• a", "• b", "╭─ rs   ⧉ Copy", "│ x", "▎ q"] {
             assert!(
                 text.iter().any(|l| l.trim_end() == expected),
                 "{expected}: {text:?}"

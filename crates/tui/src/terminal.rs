@@ -38,6 +38,8 @@ pub struct Pane {
     /// Thread ids set aside for new-thread composers, by project.
     drafts: HashMap<String, String>,
     attached: Option<Attached>,
+    /// A command waiting for its thread's shell to be ready.
+    queued: Option<(String, String)>,
     /// Keys go to the shell.
     pub focused: bool,
     /// Where the shell's screen was last drawn.
@@ -162,6 +164,49 @@ impl App {
         self.terminal.focused = opening;
     }
 
+    /// Shows the thread's terminal and runs `command` there. A shell that is busy with
+    /// something is left alone, and a new one opened instead.
+    pub fn run_in_terminal(&mut self, command: String) {
+        if !self.terminal_open() {
+            self.toggle_terminal();
+        }
+        let Some(thread) = self.terminal_thread() else {
+            return;
+        };
+        self.terminal.focused = true;
+        let chosen = self.terminal.chosen.get(&thread);
+        let busy = self.terminal.lists.get(&thread).is_some_and(|list| {
+            let shown = chosen.or_else(|| list.first().map(|t| &t.id));
+            list.iter()
+                .any(|t| Some(&t.id) == shown && t.has_running_subprocess)
+        });
+        if busy {
+            self.new_terminal();
+        }
+        let chosen = self.terminal.chosen.get(&thread);
+        let ready = !busy
+            && self.terminal.attached.as_ref().is_some_and(|a| {
+                a.thread == thread && Some(&a.id) == chosen && a.note.is_none() && !a.exited
+            });
+        self.terminal.queued = Some((thread, command));
+        if ready {
+            self.run_queued();
+        }
+    }
+
+    fn run_queued(&mut self) {
+        let attached = self.terminal.attached.as_ref();
+        let here = self
+            .terminal
+            .queued
+            .as_ref()
+            .is_some_and(|(thread, _)| attached.is_some_and(|a| a.thread == *thread));
+        if here && let Some((_, command)) = self.terminal.queued.take() {
+            self.terminal_paste(&command);
+            self.terminal_write("\r".into());
+        }
+    }
+
     fn terminal_command(&mut self, thread: String, id: String, action: TerminalAction) {
         self.send(Command::Terminal {
             thread_id: thread,
@@ -254,10 +299,16 @@ impl App {
                     let action = TerminalAction::Restart { cols, rows };
                     return self.terminal_command(thread, id, action);
                 }
+                let attached_failed = attached.note.is_some();
                 // The server may still hold the size another viewer gave it.
                 if (snapshot.cols, snapshot.rows) != (Some(cols), Some(rows)) {
                     self.terminal_command(thread, id, TerminalAction::Resize { cols, rows });
                 }
+                // A shell that could not start must not run this later by surprise.
+                if attached_failed {
+                    self.terminal.queued = None;
+                }
+                self.run_queued();
                 return;
             }
             TerminalUpdate::Output(output) => {

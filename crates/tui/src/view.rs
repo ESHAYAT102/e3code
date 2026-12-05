@@ -1227,6 +1227,29 @@ fn meta_hits(frame: &mut Frame, app: &mut App, area: Rect, top: usize, buttons: 
     }
 }
 
+/// The Copy and Run buttons of code blocks in a message starting at line `first`.
+fn code_buttons(blocks: Vec<markdown::Code>, first: usize, buttons: &mut Vec<MetaButton>) {
+    for block in blocks {
+        let line = first + block.line;
+        if let (Some((column, width)), Some(command)) = (block.run, block.command) {
+            buttons.push(MetaButton {
+                line,
+                column,
+                width,
+                tooltip: "Run in this thread's terminal",
+                act: Act::RunCode(command),
+            });
+        }
+        buttons.push(MetaButton {
+            line,
+            column: block.copy.0,
+            width: block.copy.1,
+            tooltip: "Copy code",
+            act: Act::Copy(block.text),
+        });
+    }
+}
+
 fn transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     if area.height == 0 {
         return;
@@ -1262,7 +1285,17 @@ fn transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                 let (index, rendered, is_tool) = match &row {
                     Entry::Item(index) => {
                         let entry = &view.items[*index];
-                        let rendered = item_lines(app, entry, area.width.into());
+                        let rendered = match &entry.kind {
+                            ItemKind::Assistant { text, .. } => {
+                                let (rendered, blocks) =
+                                    markdown::render_code(text, area.width.into(), &theme);
+                                // A blank line may yet go in above this message.
+                                let gap = usize::from(!lines.is_empty());
+                                code_buttons(blocks, lines.len() + gap, &mut buttons);
+                                rendered
+                            }
+                            _ => item_lines(app, entry, area.width.into()),
+                        };
                         let is_tool = matches!(
                             entry.kind,
                             ItemKind::Command { .. }

@@ -1242,3 +1242,69 @@ fn search_shows_results_as_it_is_typed() {
     let text = screen(&mut app, &mut terminal);
     assert!(text.contains("Matched in a message"), "{text}");
 }
+
+#[test]
+fn code_blocks_copy_and_run_in_the_thread_terminal() {
+    let (mut app, commands) = sample();
+    let mut terminal = large();
+    app.event(Event::Thread(Box::new(ThreadView {
+        thread_id: "a".into(),
+        summary: thread("a", "Build", false),
+        items: vec![Item {
+            id: "m".into(),
+            kind: ItemKind::Assistant {
+                text: "Run:\n\n```bash\necho one\n```\n\n```rs\nfn x() {}\n```".into(),
+                streaming: false,
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    })));
+    let text = screen(&mut app, &mut terminal);
+    assert_eq!(text.matches("⧉ Copy").count(), 2, "{text}");
+    assert_eq!(text.matches("▷ Run").count(), 1, "{text}");
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        find(&text, "⧉ Copy"),
+    );
+    assert!(app.clipboard.is_some());
+    while commands.try_recv().is_ok() {}
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        find(&text, "▷ Run"),
+    );
+    assert!(app.terminal_open());
+    // Nothing is typed until the shell has arrived.
+    screen(&mut app, &mut terminal);
+    let writes = |commands: &Receiver<Command>| {
+        commands
+            .try_iter()
+            .filter_map(|c| match c {
+                Command::Terminal {
+                    terminal_id,
+                    action: TerminalAction::Write(data),
+                    ..
+                } => Some((terminal_id, data)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(writes(&commands).is_empty());
+    app.event(Event::Terminal {
+        thread_id: "a".into(),
+        terminal_id: DEFAULT_TERMINAL_ID.into(),
+        update: TerminalUpdate::Snapshot(TerminalSnapshot {
+            history: "$ ".into(),
+            status: TerminalStatus::Running,
+            exit_code: None,
+            exit_signal: None,
+            error: None,
+            cols: Some(80),
+            rows: Some(10),
+        }),
+    });
+    let data: String = writes(&commands).into_iter().map(|w| w.1).collect();
+    assert_eq!(data, "echo one\r");
+}
