@@ -1610,13 +1610,12 @@ fn composer(frame: &mut Frame, app: &mut App, area: Rect, chips: bool) {
         .map(|r| r.0.iter().map(Span::width).sum::<usize>() + 3)
         .sum::<usize>()
         + 2;
-    // The last gap is a cell short, so the send arrow sits as far from the side border
-    // as it looks to sit from the bottom one.
+    // The send arrow ends up one clear cell short of the side border.
     let mut at = area.right().saturating_sub(total as u16 - 1).max(x + 11);
     let last = right.len() - 1;
     for (i, (spans, act)) in right.into_iter().enumerate() {
         // Space around the send arrow is not part of it, so a click there does nothing.
-        at += u16::from(i == last);
+        at += 2 * u16::from(i == last);
         let needed: usize = spans.iter().map(Span::width).sum();
         if usize::from(at) + needed >= usize::from(area.right()) {
             break;
