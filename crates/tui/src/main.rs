@@ -36,11 +36,37 @@ const HELP: &str = "e3code: T3 Code in your terminal
 
 Usage: e3code [--base-dir <T3 data directory>] [--url <server>]
               [--pair <code or link>] [--allow-insecure-http]
+       e3code update    Build and install the latest version.
 
 Local connections use the running T3 Code server or start one with `t3` and pair automatically.
 For a remote server, create a pairing link in T3 Code under Settings → Sharing & access.
 To work with several machines at once, open the palette (ctrl+k) → Machines.
 Themes: built in, or add TOML files to ~/.config/e3code/themes/.";
+
+const INSTALLER: &str = "https://get.eshayat.com/e3code/scripts/install.sh";
+
+/// Runs the latest install script over this copy of e3code.
+fn update() -> Result<(), String> {
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    let directory = program
+        .parent()
+        .ok_or("Cannot tell where e3code is installed.")?;
+    // The whole script is downloaded before any of it runs.
+    let status = std::process::Command::new("sh")
+        .args([
+            "-c",
+            r#"script=$(curl -fsSL "$1") && printf '%s\n' "$script" | sh"#,
+        ])
+        .args(["sh", INSTALLER])
+        .env("XDG_BIN_HOME", directory)
+        .status()
+        .map_err(|e| format!("Update failed: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Update failed.".into())
+    }
+}
 
 fn options() -> Result<Option<Options>, String> {
     let mut options = Options::default();
@@ -212,14 +238,18 @@ fn run(client: e3_core::Client, mut herdr: Option<herdr::Herdr>) -> std::io::Res
 }
 
 fn main() {
-    let result = options().and_then(|options| match options {
-        None => {
-            println!("{HELP}");
-            Ok(())
-        }
-        Some(options) => connect(options)
-            .and_then(|client| run(client, herdr::Herdr::detect()).map_err(|e| e.to_string())),
-    });
+    let result = if std::env::args().nth(1).as_deref() == Some("update") {
+        update()
+    } else {
+        options().and_then(|options| match options {
+            None => {
+                println!("{HELP}");
+                Ok(())
+            }
+            Some(options) => connect(options)
+                .and_then(|client| run(client, herdr::Herdr::detect()).map_err(|e| e.to_string())),
+        })
+    };
     if let Err(message) = result {
         eprintln!("{message}");
         std::process::exit(1);

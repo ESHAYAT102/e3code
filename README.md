@@ -24,6 +24,14 @@ From a checkout:
 
 Linux is what e3code is developed on. macOS is untested, and pasting images does not work there yet.
 
+## Update
+
+```sh
+e3code update
+```
+
+This builds the latest version and installs it over the one you ran. Restart any open e3code afterwards.
+
 ## Uninstall
 
 Removes the program and keeps your sign-in, settings and themes:
