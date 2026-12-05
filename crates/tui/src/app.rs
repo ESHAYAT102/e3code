@@ -765,6 +765,23 @@ impl App {
         self.select(id);
     }
 
+    /// Closes a thread that is going away, in favour of its neighbour in the sidebar.
+    pub(crate) fn leave_thread(&mut self, id: &str) {
+        if self.current().is_none_or(|t| t.id != id) {
+            return;
+        }
+        let project = self.current().map(|t| t.project_id.clone());
+        let ids = self.listed_ids();
+        let next = match ids.iter().position(|other| other == id) {
+            Some(at) => ids.get(at + 1).or_else(|| ids.get(at.checked_sub(1)?)),
+            None => ids.first(),
+        };
+        match next.cloned() {
+            Some(next) => self.select(next),
+            None => self.new_thread(project),
+        }
+    }
+
     pub fn summary(&self, id: &str) -> Option<&ThreadSummary> {
         self.threads().find(|t| t.id == id).or_else(|| {
             self.view

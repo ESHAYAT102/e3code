@@ -986,6 +986,27 @@ fn control_tab_loops_over_the_threads_on_show() {
 }
 
 #[test]
+fn deleting_the_open_thread_closes_it() {
+    let (mut app, _commands) = sample();
+    app.event(Event::Sidebar(Sidebar {
+        active: vec![thread("a", "One", false), thread("b", "Two", false)],
+        ..Default::default()
+    }));
+    screen(&mut app, &mut large());
+    let delete = |app: &mut App, id: &str| app.run(Act::Thread(id.into(), ThreadAction::Delete));
+    delete(&mut app, "b");
+    assert_eq!(app.selected.as_deref(), Some("a"));
+    delete(&mut app, "a");
+    assert_eq!(app.selected.as_deref(), Some("b"));
+    app.event(Event::Sidebar(Sidebar {
+        active: vec![thread("b", "Two", false)],
+        ..Default::default()
+    }));
+    delete(&mut app, "b");
+    assert!(app.selected.is_none() && app.pending.is_some());
+}
+
+#[test]
 fn limits_are_refreshed_while_shown_and_read_as_left() {
     let (mut app, commands) = sample();
     let window = |used| UsageWindow {

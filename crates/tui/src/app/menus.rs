@@ -513,7 +513,12 @@ impl App {
             }
             Act::StashDelete(id) => self.send(Command::StashRemove(id)),
             Act::Send(mode) => self.submit(mode),
-            Act::Thread(id, action) => self.thread_action(id, action),
+            Act::Thread(id, action) => {
+                if matches!(action, ThreadAction::Delete) {
+                    self.leave_thread(&id);
+                }
+                self.thread_action(id, action);
+            }
             Act::ThreadMenu(id) => {
                 let items = self.thread_menu(&id);
                 self.menu(at, items);
