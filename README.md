@@ -42,7 +42,9 @@ Linux is what e3code is developed on. macOS is untested, and pasting images does
 e3code update
 ```
 
-This builds the latest version and installs it over the one you ran. Restart any open e3code afterwards.
+The updater checks the repository and skips the build if your installed revision is current.
+Builds without a recorded revision update once to pick up this check. Restart any open e3code
+after installing an update.
 
 ## Uninstall
 

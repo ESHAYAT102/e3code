@@ -46,8 +46,33 @@ For a remote server, create a pairing link in T3 Code under Settings → Sharing
 To work with several machines at once, open the palette (ctrl+k) → Machines.
 Themes: built in, or add TOML files to ~/.config/e3code/themes/.";
 
-/// Runs the latest install script over this copy of e3code.
+/// Runs the installer when this copy is older than the remote's default branch.
 fn update() -> Result<(), String> {
+    if let Some(installed) = option_env!("E3CODE_BUILD_REVISION").filter(|id| !id.is_empty()) {
+        let repo = std::env::var_os("E3CODE_REPO")
+            .filter(|repo| !repo.is_empty())
+            .unwrap_or_else(|| "https://get.eshayat.com/e3code.git".into());
+        let output = std::process::Command::new("git")
+            .args(["ls-remote", "--exit-code", "--"])
+            .arg(repo)
+            .arg("HEAD")
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .map_err(|error| format!("Could not check for updates: {error}"))?;
+        if !output.status.success() {
+            return Err("Could not check for updates from the e3code repository.".into());
+        }
+        let latest = String::from_utf8_lossy(&output.stdout);
+        let latest = latest
+            .lines()
+            .find_map(|line| line.strip_suffix("\tHEAD"))
+            .ok_or("Could not resolve the latest e3code revision.")?;
+        if installed == latest {
+            println!("e3code is already up to date.");
+            return Ok(());
+        }
+    }
+
     let program = std::env::current_exe().map_err(|e| e.to_string())?;
     let directory = program
         .parent()

@@ -63,9 +63,24 @@
 
         Write-Host 'Building e3code'
         $targetDir = Join-Path $work 'target'
-        & cargo build --release --locked --target $target --target-dir $targetDir --manifest-path (Join-Path $source 'Cargo.toml') -p e3code
-        if ($LASTEXITCODE -ne 0) {
-            throw 'Build failed. For the MSVC Rust toolchain, install Visual Studio Build Tools with Desktop development with C++.'
+        $previousRevision = $env:E3CODE_BUILD_REVISION
+        try {
+            $env:E3CODE_BUILD_REVISION = $null
+            if ((Test-Path -LiteralPath (Join-Path $source '.git')) -and
+                (Get-Command git -ErrorAction SilentlyContinue)) {
+                $changes = & git -C $source status --porcelain
+                if ($LASTEXITCODE -eq 0 -and -not $changes) {
+                    $revision = & git -C $source rev-parse HEAD
+                    if ($LASTEXITCODE -eq 0) { $env:E3CODE_BUILD_REVISION = $revision }
+                }
+            }
+            & cargo build --release --locked --target $target --target-dir $targetDir --manifest-path (Join-Path $source 'Cargo.toml') -p e3code
+            if ($LASTEXITCODE -ne 0) {
+                throw 'Build failed. For the MSVC Rust toolchain, install Visual Studio Build Tools with Desktop development with C++.'
+            }
+        }
+        finally {
+            $env:E3CODE_BUILD_REVISION = $previousRevision
         }
 
         New-Item -ItemType Directory -Force -Path $installDir | Out-Null

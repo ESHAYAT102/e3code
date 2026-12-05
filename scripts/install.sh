@@ -91,7 +91,12 @@ fi
 
 say "Building e3code (the first build takes a few minutes)"
 target=${CARGO_TARGET_DIR:-$work/target}
-CARGO_TARGET_DIR=$target cargo build --release --locked \
+revision=
+if [ -e "$source_dir/.git" ] && have git &&
+    changes=$(git -C "$source_dir" status --porcelain) && [ -z "$changes" ]; then
+    revision=$(git -C "$source_dir" rev-parse HEAD)
+fi
+E3CODE_BUILD_REVISION=$revision CARGO_TARGET_DIR=$target cargo build --release --locked \
     --manifest-path "$source_dir/Cargo.toml" -p e3code
 
 mkdir -p "$install_dir"
