@@ -2,7 +2,6 @@
 mod anim;
 mod app;
 mod browser;
-mod demo;
 mod editor;
 mod herdr;
 mod markdown;
@@ -34,7 +33,7 @@ use std::time::{Duration, Instant};
 
 const HELP: &str = "e3code: T3 Code in your terminal
 
-Usage: e3code [--demo] [--base-dir <T3 data directory>] [--url <server>]
+Usage: e3code [--base-dir <T3 data directory>] [--url <server>]
               [--pair <code or link>] [--allow-insecure-http]
 
 Local connections use the running T3 Code server or start one with `t3` and pair automatically.
@@ -196,13 +195,6 @@ fn run(client: e3_core::Client, mut herdr: Option<herdr::Herdr>) -> std::io::Res
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--demo") {
-        if let Err(error) = run(demo::connect(), None) {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-        return;
-    }
     let result = options().and_then(|options| match options {
         None => {
             println!("{HELP}");

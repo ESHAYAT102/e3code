@@ -43,8 +43,7 @@ T3 Code and your threads in `~/.t3` are never touched.
 ## Run
 
 ```sh
-e3code          # your T3 Code threads
-e3code --demo   # sample data, nothing is changed
+e3code
 ```
 
 | Option | Meaning |
@@ -131,7 +130,11 @@ Keys: `text`, `muted`, `faint`, `accent`, `border`, `popup`, `popup_active`, `gr
 cargo fmt
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p e3code -- --demo
+cargo run -p e3code
 ```
 
 `crates/core` talks to T3 Code, and `crates/tui` is the interface.
+
+## License
+
+[MIT](LICENSE)
