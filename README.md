@@ -63,9 +63,19 @@ While that server runs, the desktop app cannot open the same data. To use the ap
 kill "$(jq .pid ~/.t3/userdata/server-runtime.json)"
 ```
 
+### Several machines
+
+e3code can work with other machines running T3 Code beside this one. Their threads and projects share the sidebar, and each thread card names its machine. Open `ctrl+k` → **Machines** to add one:
+
+- **SSH**: enter `user@host` or an alias from `~/.ssh/config`. The login must work without a password prompt, and the machine needs Linux or macOS with `t3` installed. If no T3 server is running there, e3code starts its `t3code` service, or a server of its own.
+- **Pairing link**: for anything else, including Windows. Run `t3 pair` there and paste the link. The server has to be reachable from here (`t3 up --lan`, or Tailscale); plain HTTP is accepted only on private and Tailscale addresses.
+
+To add a project on another machine, choose **Add project** and pick the machine. Search, archived threads, pull requests, usage and settings show the machine of the thread you are on. T3 Connect and the desktop app's saved machines are not used.
+
 ## Features
 
 - Sidebar with pinned, snoozed and settled threads, and a project menu
+- Under 100 columns, the thread list and the chat each take the full window, with a back button in the chat
 - Right-click menus, message queue, steering, approvals and questions
 - Cite, reply to and fork from responses
 - Terminals under the chat, the same server-side shells as the app
@@ -99,7 +109,8 @@ The mouse works throughout: click, scroll, and right-click for menus.
 | `ctrl+z` / `ctrl+y` | Undo / redo |
 | `ctrl+←` / `ctrl+→` | Move by word |
 | `ctrl+backspace` | Delete a word |
-| `ctrl+q` | Toggle the sidebar |
+| `ctrl+tab` / `ctrl+shift+tab` | Next / previous thread in the sidebar |
+| `ctrl+q` | Toggle the sidebar (in a narrow window, switch between list and chat) |
 | Drag the sidebar's edge | Resize the sidebar |
 | `ctrl+d` | View changes |
 | ``ctrl+` `` | Open or close the terminal |

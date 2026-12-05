@@ -222,6 +222,8 @@ pub fn draw(frame: &mut Frame, app: &App, state: &mut State) -> Rect {
             Line::styled(truncate(text, list.width.into()), theme.muted()),
         );
     }
+    // Everything under the favorites tab is one, so its rows need no star to say so.
+    let stars = searching || !matches!(state.tab, Tab::Favorites);
     for (row, (index, choice)) in rows
         .iter()
         .enumerate()
@@ -258,7 +260,11 @@ pub fn draw(frame: &mut Frame, app: &App, state: &mut State) -> Rect {
             Span::styled(check, theme.accent()),
             Span::raw(" ".repeat(gap)),
             Span::styled(
-                if star { " ★ " } else { " ☆ " },
+                match (stars, star) {
+                    (false, _) => "   ",
+                    (true, true) => " ★ ",
+                    (true, false) => " ☆ ",
+                },
                 if star {
                     theme.color(theme.yellow)
                 } else {
@@ -273,7 +279,9 @@ pub fn draw(frame: &mut Frame, app: &App, state: &mut State) -> Rect {
         state
             .hits
             .push((Rect::new(list.x, y, list.width, 1), Target::Model(index)));
-        state.hits.push((star_at, Target::Star(index)));
+        if stars {
+            state.hits.push((star_at, Target::Star(index)));
+        }
     }
     put(
         Rect::new(x, inside.bottom() - 1, list_width, 1),

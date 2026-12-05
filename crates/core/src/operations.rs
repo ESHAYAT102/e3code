@@ -460,6 +460,12 @@ pub(crate) async fn upload(rpc: &Rpc, auth: &Auth, path: PathBuf) -> Result<Repl
 }
 
 pub(crate) fn path_title(path: &str) -> String {
+    // A Windows server's paths, which `Path` does not split on Unix.
+    if !path.starts_with('/')
+        && let Some((_, name)) = path.trim_end_matches('\\').rsplit_once('\\')
+    {
+        return name.to_owned();
+    }
     Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
@@ -509,11 +515,21 @@ pub(crate) async fn query(
     rpc: &Rpc,
     query: Query,
     threads: HashMap<String, Value>,
-    limits: Vec<UsageWindow>,
     providers: &Value,
 ) -> Result<Reply, String> {
     let empty = json!({});
     match query {
+        Query::BrowseFolders { path } => {
+            let data = rpc
+                .call("filesystem.browse", json!({"partialPath":path}))
+                .await?;
+            Ok(Reply::Folders {
+                path: string(&data["parentPath"]),
+                folders: values(&data["entries"])
+                    .map(|entry| (string(&entry["name"]), string(&entry["fullPath"])))
+                    .collect(),
+            })
+        }
         Query::Diff { thread_id } => {
             let projection = rpc
                 .call(
@@ -723,47 +739,10 @@ pub(crate) async fn query(
                 strval(&result["body"])
             )))
         }
-        Query::Usage => {
-            let day = chrono::Utc::now().date_naive().to_string();
-            let result = rpc
-                .call(
-                    "server.getUsageSummary",
-                    json!({"sinceDay":day,"untilDay":day,"timeZone":"UTC","provisional":true}),
-                )
-                .await;
-            let mut limits = limits;
-            if let Ok(result) = result {
-                let mut totals = std::collections::BTreeMap::<String, (u64, u64)>::new();
-                for bucket in values(&result["buckets"]) {
-                    let entry = totals.entry(string(&bucket["provider"])).or_default();
-                    entry.0 += [
-                        "uncachedInputTokens",
-                        "cachedInputTokens",
-                        "cacheCreationTokens",
-                    ]
-                    .into_iter()
-                    .map(|key| bucket["totals"][key].as_u64().unwrap_or_default())
-                    .sum::<u64>();
-                    entry.1 += bucket["totals"]["outputTokens"]
-                        .as_u64()
-                        .unwrap_or_default();
-                }
-                limits.extend(
-                    totals
-                        .into_iter()
-                        .filter(|(_, amount)| *amount != (0, 0))
-                        .map(|(provider, (input, output))| UsageWindow {
-                            provider,
-                            label: "Today (UTC)".into(),
-                            detail: format!("{input} input · {output} output tokens"),
-                            ..UsageWindow::default()
-                        }),
-                );
-            } else if limits.is_empty() {
-                return Err(result.unwrap_err());
-            }
-            Ok(Reply::Usage(limits))
-        }
+        Query::RefreshUsageLimits => rpc
+            .call("server.refreshProviders", json!({"limitsOnly": true}))
+            .await
+            .map(|_| Reply::LimitsRefreshed),
         Query::UsageSummary { days } => crate::usage::query(rpc, days)
             .await
             .map(|summary| Reply::UsageSummary(Box::new(summary))),
@@ -1004,7 +983,6 @@ mod tests {
                     cwd: cwd.into(),
                 },
                 HashMap::new(),
-                Vec::new(),
                 &providers,
             )
             .await

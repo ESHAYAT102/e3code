@@ -54,6 +54,7 @@ fn model(value: &Value) -> ModelSelection {
 pub(crate) fn project(value: &Value) -> Project {
     Project {
         id: string(&value["id"]),
+        environment: String::new(),
         title: string(&value["title"]),
         root: string(&value["workspaceRoot"]),
         default_model: (!value["defaultModelSelection"].is_null())

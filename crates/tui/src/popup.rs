@@ -177,16 +177,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 items,
                 filter,
                 cursor,
+                live,
                 rect,
             } => {
-                let matches = filtered(items, filter.text());
+                let matches = filtered(items, if *live { "" } else { filter.text() });
                 *rect = centered(area, 84, (matches.len() as u16 + 4).clamp(6, 22));
                 let inner = panel(frame, app, *rect, title);
                 let height = usize::from(inner.height.saturating_sub(2));
                 *cursor = (*cursor).min(matches.len().saturating_sub(1));
                 let first = cursor.saturating_sub(height.saturating_sub(1));
                 let query = if filter.is_empty() {
-                    Span::styled("Type to filter…", app.theme.faint())
+                    let hint = if *live {
+                        "Type to search…"
+                    } else {
+                        "Type to filter…"
+                    };
+                    Span::styled(hint, app.theme.faint())
                 } else {
                     Span::styled(filter.text().to_string(), app.theme.text())
                 };

@@ -669,7 +669,10 @@ fn isolated_server_round_trip() {
         ),
         Reply::Diff(_)
     ));
-    assert!(matches!(query(&client, Query::Usage), Reply::Usage(_)));
+    assert!(matches!(
+        query(&client, Query::RefreshUsageLimits),
+        Reply::LimitsRefreshed
+    ));
 
     git(workspace.path(), &["config", "user.name", "e3code Test"]);
     git(
@@ -1042,4 +1045,132 @@ fn isolated_terminal_round_trip() {
             matches!(event, Event::Terminals { thread_id, terminals } if thread_id == id && terminals.is_empty()).then_some(())
         },
     );
+}
+
+/// A server on its own port and data directory, and the address it answers at.
+fn spawn_isolated(t3: &std::ffi::OsStr, data: &Path) -> (Server, String) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut server = Server::start(t3, data.to_str().unwrap(), port);
+    let until = Instant::now() + Duration::from_secs(30);
+    while !data.join("userdata/server-runtime.json").exists() {
+        assert!(Instant::now() < until && server.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    (server, format!("http://127.0.0.1:{port}"))
+}
+
+#[test]
+#[ignore = "requires the T3 Code CLI and two available loopback ports"]
+fn two_isolated_machines_share_one_client() {
+    let t3 = std::env::var_os("E3_TEST_T3").unwrap_or_else(|| "t3".into());
+    let here = tempfile::tempdir().unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let credentials = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(credentials.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (_first, first) = spawn_isolated(&t3, here.path());
+    let (_second, second) = spawn_isolated(&t3, there.path());
+    let options = Options {
+        url: Some(first),
+        directory: Some(credentials.path().to_path_buf()),
+        pair: Some(pairing_code(&t3, here.path().to_str().unwrap())),
+        ..Options::default()
+    };
+    let client = connect_hub(options, |_| {}).expect("first machine");
+    let code = pairing_code(&t3, there.path().to_str().unwrap());
+    client
+        .commands
+        .send(Command::AddEnvironment(EnvironmentTarget::Link(format!(
+            "{second}/pair#token={code}"
+        ))))
+        .unwrap();
+    let key = receive(&client, "second machine", |event| match event {
+        Event::Environments(list) if list.len() == 2 && list[1].connected => {
+            Some(list[1].key.clone())
+        }
+        _ => None,
+    });
+    let saved = std::fs::read_to_string(credentials.path().join("environments.json"));
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut saved = saved.unwrap_or_default();
+    while !saved.contains(&key) && Instant::now() < until {
+        let _ = client.events.recv_timeout(Duration::from_millis(100));
+        saved = std::fs::read_to_string(credentials.path().join("environments.json"))
+            .unwrap_or_default();
+    }
+    assert!(saved.contains(&key) && !saved.contains(&code), "{saved}");
+
+    // Everything about the second machine goes to it.
+    client.commands.send(Command::Focus(key.clone())).unwrap();
+    let providers = receive(&client, "its providers", |event| match event {
+        Event::Providers(providers) if providers.iter().any(|p| !p.models.is_empty()) => {
+            Some(providers)
+        }
+        _ => None,
+    });
+    std::fs::create_dir(workspace.path().join("inner")).unwrap();
+    let root = workspace.path().to_str().unwrap().to_owned();
+    let listed = query(
+        &client,
+        Query::BrowseFolders {
+            path: format!("{root}/"),
+        },
+    );
+    assert!(
+        matches!(&listed, Reply::Folders { folders, .. } if folders.iter().any(|f| f.0 == "inner")),
+        "{listed:?}"
+    );
+    client
+        .commands
+        .send(Command::AddProject { path: root.clone() })
+        .unwrap();
+    let project = receive(&client, "project there", |event| match event {
+        Event::Projects(projects) => projects.into_iter().find(|p| p.root == root),
+        _ => None,
+    });
+    assert_eq!(project.environment, key);
+
+    // From the first machine's focus, the project still says where the thread belongs.
+    client.commands.send(Command::Focus(String::new())).unwrap();
+    let provider = providers.iter().find(|p| !p.models.is_empty()).unwrap();
+    client
+        .commands
+        .send(Command::CreateThread {
+            new: NewThread {
+                id: None,
+                project_id: project.id.clone(),
+                model: ModelSelection {
+                    instance_id: provider.instance_id.clone(),
+                    model: provider.models[0].slug.clone(),
+                    ..ModelSelection::default()
+                },
+                runtime_mode: RuntimeMode::default(),
+                plan_mode: false,
+                branch: None,
+                new_worktree: false,
+            },
+            first: None,
+        })
+        .unwrap();
+    let id = receive(&client, "thread there", |event| match event {
+        Event::ThreadCreated { thread_id } => Some(thread_id),
+        _ => None,
+    });
+    sidebar(&client, "the thread in the merged list", |s| {
+        s.active.iter().any(|t| t.id == id)
+    });
+    thread(&client, &id, ThreadAction::Rename("Over there".into()));
+    sidebar(&client, "its rename", |s| {
+        s.active.iter().any(|t| t.title == "Over there")
+    });
+
+    client
+        .commands
+        .send(Command::RemoveEnvironment(key))
+        .unwrap();
+    sidebar(&client, "its threads leaving", |s| {
+        s.active.iter().all(|t| t.id != id)
+    });
 }

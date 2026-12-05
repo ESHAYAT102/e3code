@@ -164,6 +164,7 @@ impl App {
             item("Search all messages", Act::Search).detail("ctrl+f"),
             item("Archived threads", Act::Archived),
             item("Add project", Act::AddProject),
+            item("Machines (environments)", Act::Environments),
         ];
         if let Some(id) = self.current().map(|t| t.id.clone()) {
             let act = |a| Act::Thread(id.clone(), a);
@@ -212,7 +213,15 @@ impl App {
             item("Usage", Act::Usage),
             item("Settings", Act::Settings),
             item("Theme", Act::ThemeMenu),
-            item("Toggle sidebar", Act::ToggleSidebar).detail("ctrl+q"),
+            item(
+                if self.narrow {
+                    "Threads / chat"
+                } else {
+                    "Toggle sidebar"
+                },
+                Act::ToggleSidebar,
+            )
+            .detail("ctrl+q"),
             item("Toggle reasoning", Act::ToggleReasoning).detail("ctrl+r"),
             item("Reconnect", Act::Reconnect),
             item("Quit", Act::Quit).detail("ctrl+c ctrl+c"),
@@ -237,20 +246,41 @@ impl App {
             Act::NewTerminal => self.new_terminal(),
             Act::ChooseTerminal(id) => self.choose_terminal(id),
             Act::CloseTerminal(id) => self.close_terminal(id),
-            Act::Select(id) => self.select(id),
-            Act::NewThread => self.new_thread(None),
-            Act::NewThreadIn(project) => self.new_thread(Some(project)),
+            Act::Select(id) => {
+                self.select(id);
+                self.show_chat();
+            }
+            Act::NewThread => {
+                self.new_thread(None);
+                self.show_chat();
+            }
+            Act::NewThreadIn(project) => {
+                self.new_thread(Some(project));
+                self.show_chat();
+            }
             Act::PickProject => {
                 let mut items: Vec<MenuItem> = self
                     .projects
                     .iter()
                     .map(|p| {
-                        item(sanitize(&p.title), Act::NewThreadIn(p.id.clone()))
-                            .detail(sanitize(&p.root))
+                        let detail = match self.remote_label(&p.id) {
+                            Some(host) => format!("{host} · {}", sanitize(&p.root)),
+                            None => sanitize(&p.root),
+                        };
+                        item(sanitize(&p.title), Act::NewThreadIn(p.id.clone())).detail(detail)
                     })
                     .collect();
                 items.push(item("+ Add project…", Act::AddProject));
+                items.push(item("+ Add a machine…", Act::Environments));
                 self.pick("New thread in", items);
+            }
+            // From settings this stays the wide layout's preference in a narrow window too.
+            Act::ToggleSidebar if self.narrow && self.overlays.is_empty() => {
+                if self.listing {
+                    self.show_chat();
+                } else {
+                    self.show_list();
+                }
             }
             Act::ToggleSidebar => {
                 self.config.sidebar = !self.config.sidebar;
@@ -266,7 +296,7 @@ impl App {
                 self.config.reasoning = !self.config.reasoning;
                 self.save_config();
             }
-            Act::Search => self.prompt("Search all threads", "", PromptKind::Search),
+            Act::Search => self.open_search(),
             Act::Palette => self.palette(),
             Act::Switcher => {
                 let items = self
@@ -284,6 +314,12 @@ impl App {
                 if let Some(thread_id) = self.current().map(|t| t.id.clone()) {
                     self.query(Request::Diff, Query::Diff { thread_id });
                 }
+            }
+            Act::Shell if !self.current_environment().is_empty() => {
+                self.notify(
+                    "That folder is on another machine. Use the terminal pane instead.",
+                    true,
+                );
             }
             Act::Shell => match self.cwd().map(PathBuf::from) {
                 Some(path) if path.is_dir() => self.shell = Some(path),
@@ -508,7 +544,24 @@ impl App {
                     .map_or(at, |h| Position::new(h.rect.x, h.rect.y));
                 self.open_project_menu(button);
             }
-            Act::AddProject => self.open_folder_browser(),
+            Act::AddProject => self.add_project(),
+            Act::Environments => self.environment_list(),
+            Act::EnvironmentMenu(key) => self.environment_menu(key),
+            Act::AddSsh => self.prompt("SSH destination, e.g. user@host", "", PromptKind::AddSsh),
+            Act::AddLink => self.prompt(
+                "Pairing link (run `t3 pair` on that machine)",
+                "",
+                PromptKind::AddLink,
+            ),
+            Act::RemoveEnvironment(key) => self.remove_environment(key),
+            Act::AddProjectOn(key) => self.add_project_on(key),
+            Act::Browse { environment, path } => self.browse(environment, path),
+            Act::AddProjectAt { environment, path } => self.add_project_at(&environment, path),
+            Act::TypeProjectPath(environment) => self.prompt(
+                "Project folder (full path on that machine)",
+                "",
+                PromptKind::ProjectPath(environment),
+            ),
             Act::RenameProject(id) => {
                 let title = self
                     .project(&id)

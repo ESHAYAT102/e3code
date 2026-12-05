@@ -38,6 +38,7 @@ Usage: e3code [--base-dir <T3 data directory>] [--url <server>]
 
 Local connections use the running T3 Code server or start one with `t3` and pair automatically.
 For a remote server, create a pairing link in T3 Code under Settings → Sharing & access.
+To work with several machines at once, open the palette (ctrl+k) → Machines.
 Themes: built in, or add TOML files to ~/.config/e3code/themes/.";
 
 fn options() -> Result<Option<Options>, String> {
@@ -59,7 +60,7 @@ fn options() -> Result<Option<Options>, String> {
 }
 
 fn connect(mut options: Options) -> Result<e3_core::Client, String> {
-    match e3_core::connect_with_status(options.clone(), |status| eprintln!("{status}")) {
+    match e3_core::connect_hub(options.clone(), |status| eprintln!("{status}")) {
         Ok(client) => Ok(client),
         Err(ConnectError::PairingRequired) if std::io::stdin().is_terminal() => {
             println!("In T3 Code open Settings → Sharing & access and create a pairing link.");
@@ -70,7 +71,7 @@ fn connect(mut options: Options) -> Result<e3_core::Client, String> {
                 .read_line(&mut line)
                 .map_err(|e| e.to_string())?;
             options.pair = Some(line.trim().to_string());
-            e3_core::connect_with_status(options, |status| eprintln!("{status}")).map_err(describe)
+            e3_core::connect_hub(options, |status| eprintln!("{status}")).map_err(describe)
         }
         Err(error) => Err(describe(error)),
     }
@@ -139,6 +140,7 @@ fn run(client: e3_core::Client, mut herdr: Option<herdr::Herdr>) -> std::io::Res
             app.pasted(clip);
             dirty = true;
         }
+        app.tick();
         if dirty && let Some(herdr) = &mut herdr {
             herdr.update(&app);
         }

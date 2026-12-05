@@ -9,6 +9,9 @@ impl App {
         if self.terminal.focused && self.overlays.is_empty() && self.terminal_open() {
             return self.terminal_paste(text);
         }
+        if self.list_shown() && self.overlays.is_empty() {
+            return;
+        }
         // Some terminals send an empty paste when the clipboard holds only an image.
         if text.is_empty() {
             self.paste_requested = true;
@@ -33,8 +36,15 @@ impl App {
     pub fn key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.overlays.is_empty() {
-            if crate::terminal::is_toggle(key) {
+            if crate::terminal::is_toggle(key) && !self.list_shown() {
                 return self.toggle_terminal();
+            }
+            // Works from the terminal and with suggestions open too. With shift, tab
+            // arrives as either key.
+            if ctrl && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                let back =
+                    key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+                return self.cycle_thread(back);
             }
             // A focused terminal gets everything else, ctrl+c included.
             if self.terminal.focused && self.terminal_open() {
@@ -47,7 +57,7 @@ impl App {
             }
             if !self.overlays.is_empty() {
                 self.overlays.clear();
-            } else if !self.editor.is_empty() {
+            } else if !self.editor.is_empty() && !self.list_shown() {
                 self.editor.take();
                 self.completion = None;
             } else if self
@@ -62,12 +72,29 @@ impl App {
             return;
         }
         // ctrl+shift+v too, for terminals that keep ctrl+v for themselves.
-        if ctrl && matches!(key.code, KeyCode::Char('v' | 'V')) {
+        let hidden = self.list_shown() && self.overlays.is_empty();
+        if ctrl && matches!(key.code, KeyCode::Char('v' | 'V')) && !hidden {
             self.paste_requested = true;
             return;
         }
         if !self.overlays.is_empty() {
             return self.overlay_key(key);
+        }
+        // The composer is off screen with the list, so only keys that act on the list or
+        // open something get through.
+        if self.list_shown() {
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            let global = ctrl
+                && matches!(key.code, KeyCode::Char(c)
+                    if matches!(c.to_ascii_lowercase(), 'k' | 'p' | 'n' | 'f' | 'q' | 'x')
+                        || c == 'S'
+                        || (c == 's' && shift));
+            if !global {
+                if !ctrl {
+                    self.list_key(key.code);
+                }
+                return;
+            }
         }
         // ctrl+enter sends even with suggestions open.
         if self.completion.is_some()
@@ -134,7 +161,9 @@ impl App {
                 }
             }
             KeyCode::BackTab => self.run(Act::TogglePlan),
-            KeyCode::Tab => self.sidebar_focus = !self.sidebar_focus && self.config.sidebar,
+            KeyCode::Tab => {
+                self.sidebar_focus = !self.sidebar_focus && self.config.sidebar && !self.narrow;
+            }
             KeyCode::PageUp => self.scroll += usize::from(self.rendered.area.height.max(2) / 2),
             KeyCode::PageDown => {
                 let page = usize::from(self.rendered.area.height.max(2) / 2);
@@ -203,8 +232,23 @@ impl App {
         true
     }
 
+    fn list_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.step(true),
+            KeyCode::Down | KeyCode::Char('j') => self.step(false),
+            KeyCode::Enter if self.selected.is_some() || self.pending.is_some() => self.show_chat(),
+            KeyCode::Char('m') | KeyCode::Menu => {
+                if let Some(id) = self.selected.clone() {
+                    let items = self.thread_menu(&id);
+                    self.menu(Position::new(8, 6), items);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn step(&mut self, up: bool) {
-        let ids: Vec<String> = self.threads().map(|t| t.id.clone()).collect();
+        let ids = self.listed_ids();
         if ids.is_empty() {
             return;
         }
@@ -215,6 +259,7 @@ impl App {
         };
         self.select(ids[next].clone());
         self.sidebar_focus = true;
+        self.reveal = true;
     }
 
     fn completion_key(&mut self, key: KeyEvent) -> bool {
@@ -270,9 +315,12 @@ impl App {
                 items,
                 filter,
                 cursor,
+                live,
                 ..
             }) => {
-                let last = filtered(items, filter.text()).len().saturating_sub(1);
+                let last = filtered(items, if *live { "" } else { filter.text() })
+                    .len()
+                    .saturating_sub(1);
                 match key.code {
                     KeyCode::Up => *cursor = cursor.saturating_sub(1),
                     KeyCode::Down => *cursor = (*cursor + 1).min(last),
@@ -351,7 +399,9 @@ impl App {
             return self.overlay_mouse(at, event.kind);
         }
         match event.kind {
-            MouseEventKind::Down(MouseButton::Left) if self.side > 0 && at.x + 1 == self.side => {
+            MouseEventKind::Down(MouseButton::Left)
+                if !self.narrow && self.side > 0 && at.x + 1 == self.side =>
+            {
                 self.resizing = true;
                 self.selection = None;
                 return;
@@ -524,9 +574,10 @@ impl App {
                         items,
                         filter,
                         cursor,
+                        live,
                         ..
                     } => {
-                        let count = filtered(items, filter.text()).len();
+                        let count = filtered(items, if *live { "" } else { filter.text() }).len();
                         let height = usize::from(rect.height.saturating_sub(4));
                         let first = cursor.saturating_sub(height.saturating_sub(1));
                         let index = row.checked_sub(2).map(|r| r + first).filter(|i| *i < count);
@@ -566,9 +617,12 @@ impl App {
                         items,
                         filter,
                         cursor,
+                        live,
                         ..
                     } => {
-                        let last = filtered(items, filter.text()).len().saturating_sub(1);
+                        let last = filtered(items, if *live { "" } else { filter.text() })
+                            .len()
+                            .saturating_sub(1);
                         *cursor = if up {
                             cursor.saturating_sub(1)
                         } else {

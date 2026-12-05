@@ -5,12 +5,15 @@ pub use model::*;
 mod auth;
 mod citations;
 mod client;
+mod hub;
 mod operations;
 mod rpc;
 mod server;
+mod ssh;
 mod state;
 mod subagents;
 mod terminal;
 mod usage;
 
 pub use client::{connect, connect_with_status};
+pub use hub::connect_hub;

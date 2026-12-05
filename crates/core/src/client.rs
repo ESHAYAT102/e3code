@@ -229,7 +229,8 @@ impl Engine {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
                 let result = async {
-                    let next_auth = if auth.local {
+                    // A dropped forward has to be opened again, on a new port.
+                    let next_auth = if auth.local || options.ssh.is_some() {
                         Auth::prepare(&options, |status| self.connected(false, status)).await?
                     } else {
                         auth.clone()
@@ -424,14 +425,11 @@ impl Engine {
                                     Query::SearchThreads { .. } => self.shell.threads.clone(),
                                     _ => Default::default(),
                                 };
-                                let limits = if matches!(query, Query::Usage) {
-                                    operations::usage(&self.provider_list, &self.usage_sources)
-                                } else { Vec::new() };
                                 self.read_requests.insert(req);
                                 let rpc = rpc.clone();
                                 let providers = Arc::clone(&self.provider_list);
                                 self.reads.spawn(async move {
-                                    Completion::Reply(req, operations::query(&rpc, query, threads, limits, &providers).await)
+                                    Completion::Reply(req, operations::query(&rpc, query, threads, &providers).await)
                                 });
                             }
                             Ok(command) => {
@@ -651,7 +649,7 @@ impl Engine {
                 tokio::spawn(async move {
                     Completion::Reply(
                         req,
-                        operations::query(&rpc, query, threads, Vec::new(), &Value::Null).await,
+                        operations::query(&rpc, query, threads, &Value::Null).await,
                     )
                 })
             }
@@ -821,7 +819,12 @@ impl Engine {
                 ));
             }
         } else if id == CONFIG {
+            let mut limits_changed = false;
             for mut frame in frames {
+                limits_changed |= matches!(
+                    state::strval(&frame["type"]),
+                    "snapshot" | "providerStatuses" | "usageLimitSourcesUpdated"
+                );
                 match state::strval(&frame["type"]) {
                     "snapshot" => {
                         self.provider_list = Arc::new(frame["config"]["providers"].take());
@@ -837,6 +840,12 @@ impl Engine {
                     }
                     _ => {}
                 }
+            }
+            if limits_changed {
+                self.emit(Event::UsageLimits(operations::usage(
+                    &self.provider_list,
+                    &self.usage_sources,
+                )));
             }
         } else if id == self.generation {
             for frame in frames {

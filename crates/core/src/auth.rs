@@ -1,4 +1,5 @@
 use crate::server::LocalServer;
+use crate::ssh::{self, Tunnel};
 use crate::{ConnectError, Options};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
@@ -78,6 +80,8 @@ pub(crate) struct Auth {
     pub local: bool,
     path: PathBuf,
     credential: Credential,
+    /// Holds the SSH forward open for as long as anything uses this login.
+    _tunnel: Option<Arc<Tunnel>>,
 }
 
 pub(crate) fn fail(message: impl Into<String>) -> ConnectError {
@@ -106,7 +110,7 @@ pub(crate) fn validate_origin(
     Ok(())
 }
 
-fn pair_input(raw: &str) -> Result<(Option<Url>, String), ConnectError> {
+pub(crate) fn pair_input(raw: &str) -> Result<(Option<Url>, String), ConnectError> {
     let raw = raw.trim();
     let Ok(mut link) = Url::parse(raw) else {
         return Ok((None, raw.to_owned()));
@@ -236,21 +240,26 @@ impl Auth {
         } else {
             link_origin
         };
-        let local = explicit
-            .is_none()
+        let host = options.ssh.as_deref();
+        let local = (explicit.is_none() && host.is_none())
             .then(|| LocalServer::new(options, home.as_deref()))
             .transpose()?;
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15));
-        if local.is_some() {
+        if local.is_some() || host.is_some() {
             builder = builder.no_proxy();
         }
         let http = builder
             .build()
             .map_err(|_| fail("Could not initialize HTTP client"))?;
+        let mut tunnel = None;
         let (origin, descriptor) = if let Some(local) = &local {
             local.resolve(&http, status).await?
+        } else if let Some(host) = host {
+            let (open, origin, descriptor) = ssh::open(host, &http, &status).await?;
+            tunnel = Some(Arc::new(open));
+            (origin, descriptor)
         } else {
             let origin = explicit.unwrap();
             validate_origin(&origin, false, options.allow_insecure_http)?;
@@ -284,6 +293,9 @@ impl Auth {
         // The local server may bind a new port after a restart. Its environment ID stays the same.
         let path = if local.is_some() {
             credential_path(&directory, &format!("local:{}", descriptor.environment_id))
+        } else if host.is_some() {
+            // The forwarded port differs every time.
+            credential_path(&directory, &format!("ssh:{}", descriptor.environment_id))
         } else {
             origin_path.clone()
         };
@@ -310,6 +322,7 @@ impl Auth {
                     path: path.clone(),
                     local: is_local,
                     credential: saved,
+                    _tunnel: tunnel.clone(),
                 };
                 match auth.verify().await {
                     Ok(()) => {
@@ -327,6 +340,8 @@ impl Auth {
             pair
         } else if let Some(local) = local {
             local.pair().await?
+        } else if let Some(host) = host {
+            ssh::pair(host).await?
         } else {
             return Err(ConnectError::PairingRequired);
         };
@@ -339,6 +354,7 @@ impl Auth {
             path,
             local: is_local,
             credential,
+            _tunnel: tunnel,
         };
         auth.verify().await?;
         auth.save()?;

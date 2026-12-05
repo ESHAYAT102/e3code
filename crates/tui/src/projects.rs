@@ -34,7 +34,13 @@ fn entries(app: &App, state: &State) -> Vec<Entry> {
         .projects
         .iter()
         .filter(|p| p.title.to_lowercase().contains(&filter))
-        .map(|p| Entry::Project(p.id.clone(), p.title.clone()));
+        .map(|p| {
+            let title = match app.remote_label(&p.id) {
+                Some(host) => format!("{} ({host})", p.title),
+                None => p.title.clone(),
+            };
+            Entry::Project(p.id.clone(), title)
+        });
     // A search is for a project, so the two actions step aside.
     let fixed = if filter.is_empty() {
         vec![Entry::Add, Entry::All]

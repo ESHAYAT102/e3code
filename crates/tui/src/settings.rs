@@ -393,6 +393,7 @@ fn settings(app: &App) -> Vec<Setting> {
     for (key, title) in [
         ("ctrl+k", "Command palette"),
         ("ctrl+p", "Switch thread"),
+        ("ctrl+tab / ctrl+shift+tab", "Next / previous thread"),
         ("ctrl+n", "New thread"),
         ("ctrl+f", "Search threads"),
         ("ctrl+o", "Choose model"),

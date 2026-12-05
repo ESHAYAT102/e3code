@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod environments;
 mod input;
 mod menus;
 
@@ -95,6 +96,22 @@ pub enum Act {
     ChooseTerminal(String),
     CloseTerminal(String),
     AddProject,
+    /// The machines e3code works with.
+    Environments,
+    EnvironmentMenu(String),
+    AddSsh,
+    AddLink,
+    RemoveEnvironment(String),
+    AddProjectOn(String),
+    Browse {
+        environment: String,
+        path: String,
+    },
+    AddProjectAt {
+        environment: String,
+        path: String,
+    },
+    TypeProjectPath(String),
     RenameProject(String),
     RemoveProject(String),
     ConfirmRemoveProject(String),
@@ -203,8 +220,11 @@ pub enum PromptKind {
     RenameProject(String),
     Comment(Citation),
     Branch(String),
-    Search,
     EditQueued(String, String),
+    AddSsh,
+    AddLink,
+    /// A project folder on the machine with this key.
+    ProjectPath(String),
 }
 
 pub enum Overlay {
@@ -225,6 +245,8 @@ pub enum Overlay {
         items: Vec<MenuItem>,
         filter: Editor,
         cursor: usize,
+        /// Search results: the server matches the filter, so it is not applied again here.
+        live: bool,
         rect: Rect,
     },
     /// The model picker.
@@ -303,16 +325,18 @@ pub struct Pending {
 
 pub enum Request {
     Diff,
-    Search(String),
+    Search,
     Archived,
     Files(String),
     Branches(String),
     PullRequests,
     Text(String),
-    Usage,
+    Limits,
     /// Usage history for this many days.
     UsageHistory(u32),
     Settings,
+    /// The folders of the machine with this key.
+    Folders(String),
     /// A provider's skills and commands in one folder.
     Catalog((String, String)),
     /// An attachment for the draft `draft`; `temporary` is deleted once it is uploaded.
@@ -413,6 +437,12 @@ pub struct App {
     pub connected: bool,
     pub connection: String,
     pub server_label: String,
+    pub environments: Vec<Environment>,
+    /// The key of the machine the core was last told to focus on.
+    pub focus: String,
+    /// The text last sent to the open search, and whether its answer is still due.
+    searched: Option<String>,
+    searching: bool,
     pub projects: Vec<Project>,
     pub sidebar: Sidebar,
     sidebar_loaded: bool,
@@ -420,7 +450,9 @@ pub struct App {
     pub view: Option<ThreadView>,
     pub stash: Vec<StashEntry>,
     pub server_settings: Option<serde_json::Value>,
-    pub usage: Option<Result<Vec<UsageWindow>, String>>,
+    /// The provider limits as the server last reported them.
+    pub usage: Option<Vec<UsageWindow>>,
+    pub(crate) limits_asked: Option<Instant>,
     pub usage_history: Option<Result<UsageSummary, String>>,
 
     pub selected: Option<String>,
@@ -454,6 +486,12 @@ pub struct App {
     pub sidebar_scroll: usize,
     pub snoozed_open: bool,
     pub sidebar_focus: bool,
+    /// Too narrow for the sidebar beside the chat, so one of them has the whole window.
+    pub narrow: bool,
+    /// Which of the two a narrow window shows. It starts on the thread list.
+    pub listing: bool,
+    /// The sidebar still has to scroll to the thread the keyboard moved to.
+    pub reveal: bool,
     pub expanded: HashSet<String>,
     pub rendered: Rendered,
     pub selection: Option<Selection>,
@@ -492,6 +530,10 @@ impl App {
             connected: false,
             connection: "connecting".into(),
             server_label: String::new(),
+            environments: Vec::new(),
+            focus: String::new(),
+            searched: None,
+            searching: false,
             projects: Vec::new(),
             sidebar: Sidebar::default(),
             sidebar_loaded: false,
@@ -500,6 +542,7 @@ impl App {
             stash: Vec::new(),
             server_settings: None,
             usage: None,
+            limits_asked: None,
             usage_history: None,
             selected: None,
             project_scope: None,
@@ -525,6 +568,9 @@ impl App {
             sidebar_scroll: 0,
             snoozed_open: false,
             sidebar_focus: false,
+            narrow: false,
+            listing: true,
+            reveal: false,
             expanded: HashSet::new(),
             rendered: Rendered::default(),
             selection: None,
@@ -556,8 +602,46 @@ impl App {
     }
 
     pub fn query_usage(&mut self, days: u32) {
-        self.query(Request::Usage, Query::Usage);
+        // Ask again on the next tick, whatever was asked before.
+        self.limits_asked = None;
         self.query(Request::UsageHistory(days), Query::UsageSummary { days });
+    }
+
+    /// Keeps the limits current while they are on screen.
+    pub fn tick(&mut self) {
+        self.sync_focus();
+        self.live_search();
+        const EVERY: Duration = Duration::from_secs(60);
+        if self.limits_shown() && self.limits_asked.is_none_or(|at| at.elapsed() >= EVERY) {
+            self.limits_asked = Some(Instant::now());
+            self.query(Request::Limits, Query::RefreshUsageLimits);
+        }
+    }
+
+    pub fn open_search(&mut self) {
+        self.pick("Search all threads", Vec::new());
+        if let Some(Overlay::Picker { live, .. }) = self.overlays.last_mut() {
+            *live = true;
+        }
+        self.searched = None;
+        self.live_search();
+    }
+
+    /// Asks again whenever the text has changed, one question at a time.
+    fn live_search(&mut self) {
+        let Some(Overlay::Picker {
+            filter, live: true, ..
+        }) = self.overlays.last()
+        else {
+            return;
+        };
+        let text = filter.text().trim().to_string();
+        if self.searching || self.searched.as_ref() == Some(&text) {
+            return;
+        }
+        self.searched = Some(text.clone());
+        self.searching = true;
+        self.query(Request::Search, Query::SearchThreads { text });
     }
 
     pub fn notify(&mut self, message: impl Into<String>, error: bool) {
@@ -583,6 +667,92 @@ impl App {
             .chain(&s.active)
             .chain(&s.snoozed)
             .chain(&s.settled)
+    }
+
+    /// The threads of `list` that the sidebar's project filter lets through.
+    pub fn in_scope<'a>(
+        &'a self,
+        list: &'a [ThreadSummary],
+    ) -> impl Iterator<Item = &'a ThreadSummary> {
+        // A project that has since been removed no longer narrows the list.
+        let scope = self
+            .project_scope
+            .as_ref()
+            .filter(|id| self.project(id).is_some());
+        list.iter()
+            .filter(move |t| scope.is_none_or(|id| *id == t.project_id))
+    }
+
+    pub fn list_shown(&self) -> bool {
+        self.narrow && self.listing
+    }
+
+    /// Leaves a narrow window's thread list for the chat, which is only now being read.
+    pub fn show_chat(&mut self) {
+        let was_list = self.list_shown();
+        self.listing = false;
+        self.sidebar_focus = false;
+        if was_list && let Some(id) = self.selected.clone() {
+            self.send(Command::Thread {
+                thread_id: id,
+                action: ThreadAction::MarkRead,
+            });
+        }
+    }
+
+    pub fn show_list(&mut self) {
+        self.listing = true;
+        self.reveal = true;
+        self.sidebar_focus = false;
+        self.terminal.focused = false;
+        self.completion = None;
+        self.selection = None;
+        self.resizing = false;
+    }
+
+    /// The threads with a row in the sidebar, top to bottom. Snoozed and settled threads
+    /// count only while their rows are on screen.
+    pub(crate) fn listed_ids(&self) -> Vec<String> {
+        let shelf = |open: bool| open && self.side > 0;
+        let s = &self.sidebar;
+        let snoozed: &[_] = if shelf(self.snoozed_open) {
+            &s.snoozed
+        } else {
+            &[]
+        };
+        let settled: &[_] = if shelf(self.config.settled_open) {
+            &s.settled
+        } else {
+            &[]
+        };
+        [&s.pinned[..], &s.active, snoozed, settled]
+            .into_iter()
+            .flat_map(|list| self.in_scope(list))
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    /// Goes to the next or previous thread in the sidebar, wrapping at the ends.
+    pub fn cycle_thread(&mut self, back: bool) {
+        let ids = self.listed_ids();
+        let count = ids.len();
+        if count == 0 {
+            return;
+        }
+        // From a hidden thread or the new-thread composer, start at the matching end.
+        let at = self
+            .current()
+            .and_then(|current| ids.iter().position(|id| *id == current.id));
+        let next = match at {
+            Some(at) if back => (at + count - 1) % count,
+            Some(at) => (at + 1) % count,
+            None if back => count - 1,
+            None => 0,
+        };
+        let id = ids[next].clone();
+        self.completion = None;
+        self.reveal = true;
+        self.select(id);
     }
 
     pub fn summary(&self, id: &str) -> Option<&ThreadSummary> {
@@ -724,7 +894,12 @@ impl App {
                 self.sidebar_loaded = true;
                 self.open_initial();
             }
-            Event::Providers(providers) => self.providers = providers,
+            Event::UsageLimits(windows) => self.usage = Some(windows),
+            Event::Environments(environments) => self.environments = environments,
+            Event::Providers(providers) => {
+                self.providers = providers;
+                self.fit_pending_model();
+            }
             Event::Terminals {
                 thread_id,
                 terminals,
@@ -791,6 +966,9 @@ impl App {
         {
             crate::paste::discard(path);
         }
+        if matches!(request, Request::Search) {
+            self.searching = false;
+        }
         let reply = match result {
             Ok(reply) => reply,
             Err(error) => {
@@ -803,8 +981,6 @@ impl App {
                 }
                 if let Request::UsageHistory(days) = request {
                     self.usage_answer(days, Err(error));
-                } else if matches!(request, Request::Usage) {
-                    self.usage = Some(Err(error));
                 } else {
                     self.notify(error, true);
                 }
@@ -812,19 +988,31 @@ impl App {
             }
         };
         match (request, reply) {
+            (Request::Folders(environment), Reply::Folders { path, folders }) => {
+                self.folder_list(environment, path, folders);
+            }
             (Request::Diff, Reply::Diff(diff)) => {
                 let lines = crate::view::diff_lines(&diff, &self.theme);
                 self.show_text("Changes", lines);
             }
-            (Request::Search(text), Reply::Threads(hits)) => {
-                let items = hits
-                    .into_iter()
-                    .map(|h| {
-                        item(one_line(&h.title, 40), Act::Select(h.thread_id))
-                            .detail(one_line(&h.snippet, 60))
-                    })
-                    .collect();
-                self.pick(format!("Results for “{text}”"), items);
+            (Request::Search, Reply::Threads(hits)) => {
+                if let Some(Overlay::Picker {
+                    items,
+                    cursor,
+                    live: true,
+                    ..
+                }) = self.overlays.last_mut()
+                {
+                    *items = hits
+                        .into_iter()
+                        .map(|h| {
+                            item(one_line(&h.title, 40), Act::Select(h.thread_id))
+                                .detail(one_line(&h.snippet, 60))
+                        })
+                        .collect();
+                    *cursor = 0;
+                }
+                self.live_search();
             }
             (Request::Archived, Reply::Threads(hits)) => {
                 let items = hits
@@ -909,7 +1097,6 @@ impl App {
                     .collect();
                 self.show_text(&title, lines);
             }
-            (Request::Usage, Reply::Usage(windows)) => self.usage = Some(Ok(windows)),
             (Request::UsageHistory(days), Reply::UsageSummary(data)) => {
                 self.usage_answer(days, Ok(*data));
             }
@@ -977,10 +1164,14 @@ impl App {
         self.selection = None;
         self.answers.clear();
         self.send(Command::SelectThread(Some(id.clone())));
-        self.send(Command::Thread {
-            thread_id: id,
-            action: ThreadAction::MarkRead,
-        });
+        self.sync_focus();
+        // A thread highlighted in the list has not been read yet.
+        if !self.list_shown() {
+            self.send(Command::Thread {
+                thread_id: id,
+                action: ThreadAction::MarkRead,
+            });
+        }
     }
 
     fn default_model(&self, project: &Project) -> ModelSelection {
@@ -1027,6 +1218,8 @@ impl App {
         self.selection = None;
         self.sidebar_focus = false;
         self.send(Command::SelectThread(None));
+        self.sync_focus();
+        self.fit_pending_model();
     }
 
     // ---- composer ----
@@ -1447,6 +1640,7 @@ impl App {
             items,
             filter: Editor::default(),
             cursor: 0,
+            live: false,
             rect: Rect::default(),
         });
     }
@@ -1485,10 +1679,11 @@ impl App {
                 items,
                 filter,
                 cursor,
+                live,
                 rect,
                 ..
             }) => (
-                filtered(items, filter.text())
+                filtered(items, if *live { "" } else { filter.text() })
                     .get(*cursor)
                     .map(|i| (*i).clone()),
                 Position::new(rect.x + 4, rect.y + 4),
@@ -1540,12 +1735,9 @@ impl App {
                 Request::Text("Create branch".into()),
                 Query::CreateBranch { cwd, name: value },
             ),
-            PromptKind::Search => {
-                let query = Query::SearchThreads {
-                    text: value.clone(),
-                };
-                self.query(Request::Search(value), query);
-            }
+            PromptKind::AddSsh => self.add_environment(EnvironmentTarget::Ssh(value)),
+            PromptKind::AddLink => self.add_environment(EnvironmentTarget::Link(value)),
+            PromptKind::ProjectPath(environment) => self.add_project_at(&environment, value),
             PromptKind::EditQueued(id, run_id) => self.thread_action(
                 id,
                 ThreadAction::EditQueued {

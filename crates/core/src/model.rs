@@ -11,6 +11,8 @@ pub struct Options {
     pub url: Option<String>,
     /// Pairing code or pairing link.
     pub pair: Option<String>,
+    /// `user@host` to reach over SSH. Used instead of `url`.
+    pub ssh: Option<String>,
     /// Where credentials and the stash live. Default `~/.e3code`.
     pub directory: Option<PathBuf>,
     /// T3 Code data directory for local discovery and startup. Defaults to `T3CODE_HOME` or `~/.t3`.
@@ -30,8 +32,31 @@ pub struct Client {
     pub events: Receiver<Event>,
 }
 
+/// A machine running T3 Code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Environment {
+    /// Empty for this client's own server.
+    pub key: String,
+    pub label: String,
+    /// The SSH destination or server address; empty for this client's own server.
+    pub address: String,
+    pub connected: bool,
+    /// Why it is not connected.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvironmentTarget {
+    /// `user@host`, or an alias from `~/.ssh/config`.
+    Ssh(String),
+    /// A pairing link made on that machine.
+    Link(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// Every machine this client works with, this one first. Sent by `connect_hub`.
+    Environments(Vec<Environment>),
     Connection {
         connected: bool,
         detail: String,
@@ -44,6 +69,8 @@ pub enum Event {
     Projects(Vec<Project>),
     Sidebar(Sidebar),
     Providers(Vec<Provider>),
+    /// The provider limits the server holds, sent again whenever they change.
+    UsageLimits(Vec<UsageWindow>),
     /// The selected thread; replaces the previous value.
     Thread(Box<ThreadView>),
     /// Replaces the known server-side terminals for this thread, including an empty list.
@@ -200,6 +227,8 @@ pub enum TerminalAction {
 #[derive(Debug, Clone, Default)]
 pub struct Project {
     pub id: String,
+    /// `Environment::key` of the machine it is on; empty for this client's own server.
+    pub environment: String,
     pub title: String,
     pub root: String,
     pub default_model: Option<ModelSelection>,
@@ -597,6 +626,12 @@ pub enum ThreadAction {
 
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// The machine being looked at. Providers, queries, uploads and new projects are
+    /// its own; commands that name a thread or project still go where that one lives.
+    Focus(String),
+    AddEnvironment(EnvironmentTarget),
+    /// Forgets a machine. Its server and threads are left alone.
+    RemoveEnvironment(String),
     SelectThread(Option<String>),
     Terminal {
         thread_id: String,
@@ -691,8 +726,8 @@ pub enum Query {
         host: Option<String>,
         number: u64,
     },
-    /// Provider rate limits and token usage, for the usage popover.
-    Usage,
+    /// Asks the server to read every provider's limits again.
+    RefreshUsageLimits,
     /// The app's Usage page: token and cost history for the last `days` local days;
     /// `days == 1` means the past 24 hours in hourly buckets.
     UsageSummary {
@@ -701,6 +736,10 @@ pub enum Query {
     ProviderCatalog {
         instance_id: String,
         cwd: String,
+    },
+    /// The folders inside `path` on the server; `~/` is its home.
+    BrowseFolders {
+        path: String,
     },
     Settings,
     /// A partial settings patch, as the app sends it.
@@ -715,13 +754,19 @@ pub enum Reply {
     Files(Vec<String>),
     Branches(Vec<(String, bool)>),
     PullRequests(Vec<PullRequest>),
-    Usage(Vec<UsageWindow>),
+    /// The server re-read the limits; they arrive as `Event::UsageLimits`.
+    LimitsRefreshed,
     UsageSummary(Box<UsageSummary>),
     Catalog {
         skills: Vec<Named>,
         slash_commands: Vec<Named>,
     },
     Settings(serde_json::Value),
+    Folders {
+        path: String,
+        /// (name, full path) as the server spells them.
+        folders: Vec<(String, String)>,
+    },
     /// Human-readable text (git output, PR detail).
     Text(String),
     Done,

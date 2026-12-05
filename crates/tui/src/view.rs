@@ -166,24 +166,40 @@ pub fn provider_mark(app: &App, instance: &str) -> Span<'static> {
     }
 }
 
+/// Below this many columns the sidebar and the chat take turns at the whole window.
+const NARROW: u16 = 100;
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.hits.clear();
     let area = frame.area();
-    let side = if app.config.sidebar && area.width >= 80 {
+    app.narrow = area.width < NARROW;
+    if !app.narrow {
+        // Narrowing a wide window stays with the chat that was on screen.
+        app.listing = false;
+    } else if !app.listing {
+        app.sidebar_focus = false;
+    }
+    let list = app.list_shown();
+    let fits = area.height >= 12 && area.width >= 20;
+    app.side = if !fits {
+        0
+    } else if list {
+        area.width
+    } else if !app.narrow && app.config.sidebar {
         sidebar_width(app.config.sidebar_width, area.width)
     } else {
         0
     };
-    app.side = if area.height >= 12 { side } else { 0 };
     app.screen_width = area.width;
     app.rendered.area = Rect::default();
-    if side > 0 && area.height >= 12 {
-        sidebar(frame, app, Rect::new(0, 0, side, area.height));
+    app.terminal.area = Rect::default();
+    if app.side > 0 {
+        sidebar(frame, app, Rect::new(0, 0, app.side, area.height));
     }
-    let main = Rect::new(side, 0, area.width - side, area.height);
-    if main.width < 20 || main.height < 12 {
+    let main = Rect::new(app.side, 0, area.width - app.side, area.height);
+    if !fits || (!list && main.width < 20) {
         put(frame, main, Line::raw("Make the terminal larger."));
-    } else {
+    } else if !list {
         main_pane(frame, app, main);
     }
     crate::popup::draw(frame, app);
@@ -210,38 +226,29 @@ impl Row {
 
 fn sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme.clone();
-    // A project that has since been removed no longer narrows the list.
-    let scope = app
-        .project_scope
-        .clone()
-        .filter(|id| app.project(id).is_some());
-    let shown = |t: &ThreadSummary| scope.as_ref().is_none_or(|id| *id == t.project_id);
-    let inner_width = area.width - 1;
-    // The edge lights up under the mouse to show that it can be dragged.
-    let grabbed = app.resizing || (app.overlays.is_empty() && app.mouse.x == area.right() - 1);
-    let edge = if grabbed { theme.accent } else { theme.border };
-    frame.render_widget(
-        Block::new()
-            .borders(Borders::RIGHT)
-            .border_style(theme.color(edge)),
-        area,
-    );
-    let x = button(
-        frame,
-        app,
-        1,
-        0,
-        vec![Span::styled("◧ ", theme.muted())],
-        Act::ToggleSidebar,
-    );
-    put(
-        frame,
-        Rect::new(x + 1, 0, 14, 1),
-        Line::from(vec![
-            Span::styled("E3", theme.bold()),
-            Span::styled(" Code", theme.muted()),
-        ]),
-    );
+    let name = Line::from(vec![
+        Span::styled("E3", theme.bold()),
+        Span::styled(" Code", theme.muted()),
+    ]);
+    // A narrow window's list has nothing beside it: no edge to drag, nothing to toggle.
+    let inner_width = if app.narrow {
+        put(frame, Rect::new(2, 0, 14, 1), name);
+        area.width
+    } else {
+        // The edge lights up under the mouse to show that it can be dragged.
+        let grabbed = app.resizing || (app.overlays.is_empty() && app.mouse.x == area.right() - 1);
+        let edge = if grabbed { theme.accent } else { theme.border };
+        frame.render_widget(
+            Block::new()
+                .borders(Borders::RIGHT)
+                .border_style(theme.color(edge)),
+            area,
+        );
+        let toggle = vec![Span::styled("◧ ", theme.muted())];
+        let x = button(frame, app, 1, 0, toggle, Act::ToggleSidebar);
+        put(frame, Rect::new(x + 1, 0, 14, 1), name);
+        area.width - 1
+    };
     let muted = |text: &'static str| vec![Span::styled(text, theme.muted())];
     button(frame, app, 1, 2, muted("⌕ Search"), Act::Search);
     button(
@@ -281,19 +288,13 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let mut rows: Vec<Row> = Vec::new();
     rows.extend(
-        app.sidebar
-            .pinned
-            .iter()
-            .chain(&app.sidebar.active)
-            .filter(|t| shown(t))
+        app.in_scope(&app.sidebar.pinned)
+            .chain(app.in_scope(&app.sidebar.active))
             .cloned()
             .map(Row::Card),
     );
     let mut tail: Vec<Row> = Vec::new();
-    let in_scope = |list: &[ThreadSummary]| -> Vec<ThreadSummary> {
-        list.iter().filter(|t| shown(t)).cloned().collect()
-    };
-    let snoozed = in_scope(&app.sidebar.snoozed);
+    let snoozed: Vec<_> = app.in_scope(&app.sidebar.snoozed).cloned().collect();
     if !snoozed.is_empty() {
         tail.push(Row::Header(
             "Snoozed",
@@ -305,7 +306,7 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
             tail.extend(snoozed.into_iter().map(Row::Short));
         }
     }
-    let settled = in_scope(&app.sidebar.settled);
+    let settled: Vec<_> = app.in_scope(&app.sidebar.settled).cloned().collect();
     if !settled.is_empty() {
         let open = app.config.settled_open;
         tail.push(Row::Header(
@@ -331,6 +332,23 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     rows.extend(tail);
     app.sidebar_scroll = app.sidebar_scroll.min(rows.len().saturating_sub(1));
+    if std::mem::take(&mut app.reveal)
+        && let Some(at) = rows.iter().position(|row| {
+            matches!(row, Row::Card(t) | Row::Short(t) if app.selected.as_ref() == Some(&t.id))
+        })
+    {
+        app.sidebar_scroll = app.sidebar_scroll.min(at);
+        let room = (bottom + 1).saturating_sub(top);
+        while app.sidebar_scroll < at
+            && rows[app.sidebar_scroll..=at]
+                .iter()
+                .map(Row::height)
+                .sum::<u16>()
+                > room
+        {
+            app.sidebar_scroll += 1;
+        }
+    }
     let mut y = top;
     for row in rows.iter().skip(app.sidebar_scroll) {
         let h = row.height();
@@ -419,7 +437,13 @@ fn card(frame: &mut Frame, app: &mut App, t: &ThreadSummary, rect: Rect) {
         Rect::new(inner.x, inner.y + 1, inner.width, 1),
         Line::styled(one_line(&format!("{pin}{}", t.title), w), style),
     );
-    let host = format!("▭ {}", one_line(&app.server_label, w.saturating_sub(8)));
+    let host = format!(
+        "▭ {}",
+        one_line(
+            &sanitize(app.host_label(&t.project_id)),
+            w.saturating_sub(8)
+        )
+    );
     let gap = w.saturating_sub(width(&host) + 1);
     let provider = provider_mark(app, &t.model.instance_id);
     put(
@@ -597,13 +621,18 @@ fn header(frame: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme.clone();
     let mut x = area.x + 2;
     if area.x == 0 {
-        let spans = vec![Span::styled("◧ ", theme.muted())];
+        let glyph = if app.narrow { "← " } else { "◧ " };
+        let spans = vec![Span::styled(glyph, theme.muted())];
         x = button(frame, app, x, area.y, spans, Act::ToggleSidebar) + 1;
     }
-    if let Some((id, name)) = app
-        .current_project()
-        .map(|p| (p.id.clone(), sanitize(&p.title)))
-    {
+    if let Some((id, name)) = app.current_project().map(|p| {
+        let title = sanitize(&p.title);
+        let name = match app.remote_label(&p.id) {
+            Some(host) => format!("{title} ({host})"),
+            None => title,
+        };
+        (p.id.clone(), name)
+    }) {
         let start = x;
         let spans = vec![
             badge(&theme, &name),
@@ -1605,10 +1634,24 @@ fn composer(frame: &mut Frame, app: &mut App, area: Rect, chips: bool) {
         )],
         act,
     ));
-    let total: usize = right
-        .iter()
-        .map(|r| r.0.iter().map(Span::width).sum::<usize>() + 3)
-        .sum();
+    let span = |right: &[(Vec<Span<'static>>, Act)]| -> usize {
+        right
+            .iter()
+            .map(|r| r.0.iter().map(Span::width).sum::<usize>() + 3)
+            .sum()
+    };
+    // In a very narrow composer the extras make way, so that send never drops off.
+    let extras: [fn(&Act) -> bool; 3] = [
+        |act| matches!(act, Act::Thread(_, ThreadAction::Compact)),
+        |act| matches!(act, Act::TogglePlan),
+        |act| matches!(act, Act::ModelMenu),
+    ];
+    for extra in extras {
+        if usize::from(x + 11) + span(&right) >= usize::from(area.right()) + 3 {
+            right.retain(|(_, act)| !extra(act));
+        }
+    }
+    let total = span(&right);
     // The last gap is a cell short, so the send arrow sits as far from the side border
     // as it looks to sit from the bottom one.
     let mut at = area.right().saturating_sub(total as u16 - 1).max(x + 11);

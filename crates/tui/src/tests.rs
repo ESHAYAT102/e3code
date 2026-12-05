@@ -47,6 +47,7 @@ fn sample() -> (App, Receiver<Command>) {
         environment_id: "e".into(),
     });
     app.event(Event::Projects(vec![Project {
+        environment: String::new(),
         id: "p".into(),
         title: "t1code".into(),
         root: "/tmp".into(),
@@ -292,6 +293,7 @@ fn the_first_project_opens_the_empty_composer_in_either_event_order() {
     app.event(Event::Sidebar(Sidebar::default()));
     assert!(app.pending.is_none());
     app.event(Event::Projects(vec![Project {
+        environment: String::new(),
         id: "p".into(),
         title: "demo".into(),
         ..Default::default()
@@ -950,4 +952,293 @@ fn a_shell_that_exits_takes_its_tab_and_the_pane_with_it() {
             ..
         }
     )));
+}
+
+#[test]
+fn control_tab_loops_over_the_threads_on_show() {
+    let (mut app, _commands) = sample();
+    app.event(Event::Sidebar(Sidebar {
+        active: vec![thread("a", "One", false), thread("b", "Two", false)],
+        settled: vec![thread("s", "Done", true)],
+        ..Default::default()
+    }));
+    screen(&mut app, &mut large());
+    app.config.settled_open = true;
+    let press = |app: &mut App, code, modifiers| {
+        app.key(KeyEvent::new(code, modifiers));
+        app.selected.clone().unwrap()
+    };
+    let next = (KeyCode::Tab, KeyModifiers::CONTROL);
+    let back = (
+        KeyCode::BackTab,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert_eq!(app.selected.as_deref(), Some("a"));
+    for expected in ["b", "s", "a"] {
+        assert_eq!(press(&mut app, next.0, next.1), expected);
+    }
+    assert_eq!(press(&mut app, back.0, back.1), "s");
+    app.config.settled_open = false;
+    for expected in ["a", "b", "a"] {
+        assert_eq!(press(&mut app, next.0, next.1), expected);
+    }
+    assert_eq!(press(&mut app, back.0, back.1), "b");
+}
+
+#[test]
+fn limits_are_refreshed_while_shown_and_read_as_left() {
+    let (mut app, commands) = sample();
+    let window = |used| UsageWindow {
+        provider: "Claude".into(),
+        label: "Session".into(),
+        used_percent: Some(used),
+        ..Default::default()
+    };
+    app.event(Event::UsageLimits(vec![window(68.0)]));
+    app.run(Act::Usage);
+    if let Some(Overlay::Usage { state, .. }) = app.overlays.last_mut() {
+        state.view = crate::usage::View::Limits;
+    }
+    let refreshes = |commands: &Receiver<Command>| {
+        commands
+            .try_iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Query {
+                        query: Query::RefreshUsageLimits,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    app.tick();
+    app.tick();
+    assert_eq!(refreshes(&commands), 1);
+    assert!(screen(&mut app, &mut large()).contains("32% left"));
+    // The server's answer arrives on its own and replaces what is drawn.
+    app.event(Event::UsageLimits(vec![window(76.0)]));
+    assert!(screen(&mut app, &mut large()).contains("24% left"));
+    app.load_usage();
+    app.tick();
+    assert_eq!(refreshes(&commands), 1);
+}
+
+#[test]
+fn a_narrow_window_shows_the_list_or_the_chat() {
+    let (mut app, commands) = sample();
+    let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+    let text = screen(&mut app, &mut terminal);
+    assert!(
+        text.contains("Settled") && !text.contains("Sonnet 5.5"),
+        "{text}"
+    );
+    assert!(!text.contains('◧'), "{text}");
+
+    // Nothing typed here reaches the hidden composer.
+    app.paste("lost");
+    app.key(KeyCode::Char('z').into());
+    assert!(app.editor.is_empty());
+
+    // Opening the thread that is already highlighted reads it.
+    while commands.try_recv().is_ok() {}
+    let at = find(&text, "Build Full");
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), at);
+    assert!(commands.try_iter().any(|c| matches!(
+        c,
+        Command::Thread {
+            action: ThreadAction::MarkRead,
+            ..
+        }
+    )));
+    let text = screen(&mut app, &mut terminal);
+    assert!(
+        text.contains("Sonnet 5.5") && !text.contains("Settled"),
+        "{text}"
+    );
+
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        find(&text, "←"),
+    );
+    let text = screen(&mut app, &mut terminal);
+    assert!(text.contains("Settled"), "{text}");
+
+    // The keyboard moves the highlight without opening or reading anything.
+    while commands.try_recv().is_ok() {}
+    app.key(KeyCode::Down.into());
+    assert!(app.list_shown());
+    assert!(!commands.try_iter().any(|c| matches!(
+        c,
+        Command::Thread {
+            action: ThreadAction::MarkRead,
+            ..
+        }
+    )));
+    app.key(KeyCode::Enter.into());
+    assert!(!app.list_shown());
+
+    // Widening brings both back, and narrowing again stays in the chat.
+    let text = screen(&mut app, &mut large());
+    assert!(
+        text.contains("Settled") && text.contains('◧') && !text.contains('←'),
+        "{text}"
+    );
+    let text = screen(&mut app, &mut terminal);
+    assert!(text.contains('←') && !text.contains("Settled"), "{text}");
+
+    // Even a very narrow composer keeps its send button.
+    let mut tiny = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    let text = screen(&mut app, &mut tiny);
+    assert!(text.contains('↑'), "{text}");
+}
+
+#[test]
+fn another_machine_has_its_own_projects_models_and_folders() {
+    let (mut app, commands) = sample();
+    let mut terminal = large();
+    let machine = |key: &str, label: &str| Environment {
+        key: key.into(),
+        label: label.into(),
+        connected: true,
+        ..Default::default()
+    };
+    app.event(Event::Environments(vec![
+        machine("", "ESH"),
+        machine("h", "homelab"),
+    ]));
+    let project = |id: &str, environment: &str, title: &str| Project {
+        id: id.into(),
+        environment: environment.into(),
+        title: title.into(),
+        root: "/srv/site".into(),
+        default_model: None,
+    };
+    app.event(Event::Projects(vec![
+        project("p", "", "t1code"),
+        project("r", "h", "site"),
+    ]));
+    let sent = |commands: &Receiver<Command>| commands.try_iter().collect::<Vec<_>>();
+
+    app.run(Act::PickProject);
+    let text = screen(&mut app, &mut terminal);
+    assert!(text.contains("homelab · /srv/site"), "{text}");
+    app.overlays.clear();
+    sent(&commands);
+
+    // A draft there moves the focus, and takes a model that machine has.
+    app.run(Act::NewThreadIn("r".into()));
+    assert!(
+        sent(&commands)
+            .iter()
+            .any(|c| matches!(c, Command::Focus(key) if key == "h"))
+    );
+    app.event(Event::Providers(vec![Provider {
+        instance_id: "codex".into(),
+        name: "Codex".into(),
+        models: vec![Model {
+            slug: "gpt".into(),
+            name: "GPT there".into(),
+            options: vec![],
+        }],
+        ..Default::default()
+    }]));
+    let text = screen(&mut app, &mut terminal);
+    assert!(
+        text.contains("GPT there") && text.contains("site (homelab)"),
+        "{text}"
+    );
+
+    // Adding a project asks which machine, then walks that machine's folders.
+    app.run(Act::AddProject);
+    let text = screen(&mut app, &mut terminal);
+    assert!(
+        text.contains("Add a project on") && text.contains("homelab"),
+        "{text}"
+    );
+    app.overlays.clear();
+    sent(&commands);
+    app.run(Act::AddProjectOn("h".into()));
+    let req = sent(&commands)
+        .into_iter()
+        .find_map(|c| match c {
+            Command::Query {
+                req,
+                query: Query::BrowseFolders { path },
+            } if path == "~/" => Some(req),
+            _ => None,
+        })
+        .expect("asks the machine for its folders");
+    app.event(Event::Reply {
+        req,
+        result: Ok(Reply::Folders {
+            path: "/home/me".into(),
+            folders: vec![
+                ("code".into(), "/home/me/code".into()),
+                (".cache".into(), "/home/me/.cache".into()),
+            ],
+        }),
+    });
+    let text = screen(&mut app, &mut terminal);
+    assert!(
+        text.contains("homelab · /home/me") && text.contains("code/") && !text.contains(".cache"),
+        "{text}"
+    );
+    app.key(KeyCode::Enter.into());
+    assert!(
+        sent(&commands)
+            .iter()
+            .any(|c| matches!(c, Command::AddProject { path } if path == "/home/me"))
+    );
+
+    // The machines list offers both ways of adding one.
+    app.run(Act::Environments);
+    let text = screen(&mut app, &mut terminal);
+    assert!(
+        text.contains("over SSH") && text.contains("pairing link"),
+        "{text}"
+    );
+}
+
+#[test]
+fn search_shows_results_as_it_is_typed() {
+    let (mut app, commands) = sample();
+    let mut terminal = large();
+    let asked = |commands: &Receiver<Command>| {
+        commands.try_iter().find_map(|c| match c {
+            Command::Query {
+                req,
+                query: Query::SearchThreads { text },
+            } => Some((req, text)),
+            _ => None,
+        })
+    };
+    let hit = |title: &str| {
+        Ok(Reply::Threads(vec![SearchHit {
+            thread_id: "a".into(),
+            title: title.into(),
+            snippet: String::new(),
+        }]))
+    };
+    app.run(Act::Search);
+    let (req, text) = asked(&commands).expect("lists threads on opening");
+    assert_eq!(text, "");
+    // Typed while the first answer is still due: asked once it arrives.
+    app.key(KeyCode::Char('z').into());
+    app.tick();
+    assert!(asked(&commands).is_none());
+    app.event(Event::Reply {
+        req,
+        result: hit("Recent one"),
+    });
+    let (req, text) = asked(&commands).expect("asks for the new text");
+    assert_eq!(text, "z");
+    app.event(Event::Reply {
+        req,
+        result: hit("Matched in a message"),
+    });
+    let text = screen(&mut app, &mut terminal);
+    assert!(text.contains("Matched in a message"), "{text}");
 }

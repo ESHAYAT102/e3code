@@ -583,13 +583,10 @@ fn limits(app: &App, w: usize) -> Vec<Line<'static>> {
     let theme = &app.theme;
     let windows = match &app.usage {
         None => return vec![Line::styled("Loading…", theme.muted())],
-        Some(Err(error)) => {
-            return vec![Line::styled(one_line(error, w), theme.color(theme.red))];
-        }
-        // Token counts without a limit belong to the other two views.
-        Some(Ok(windows)) => windows.iter().filter(|w| w.used_percent.is_some()),
+        // Entries without a percentage have no bar to draw.
+        Some(windows) => windows.iter().filter(|w| w.used_percent.is_some()),
     };
-    let bar = w.saturating_sub(32).min(60);
+    let bar = w.saturating_sub(36).min(60);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut provider = "";
     for window in windows {
@@ -600,11 +597,12 @@ fn limits(app: &App, w: usize) -> Vec<Line<'static>> {
             }
             lines.push(Line::styled(one_line(provider, w), theme.bold()));
         }
-        let percent = window.used_percent.unwrap_or_default();
+        // What is left, as the app shows it.
+        let percent = 100.0 - window.used_percent.unwrap_or_default().clamp(0.0, 100.0);
         let filled = ((percent / 100.0) * bar as f64)
             .round()
             .clamp(0.0, bar as f64) as usize;
-        let color = if percent > 85.0 {
+        let color = if percent < 15.0 {
             theme.red
         } else {
             theme.accent
@@ -616,7 +614,15 @@ fn limits(app: &App, w: usize) -> Vec<Line<'static>> {
             ),
             Span::styled("━".repeat(filled), theme.color(color)),
             Span::styled("─".repeat(bar - filled), theme.faint()),
-            Span::styled(format!(" {percent:>3.0}%"), theme.text()),
+            Span::styled(
+                format!(" {percent:>3.0}% left"),
+                // An empty bar has no color of its own to warn with.
+                if percent < 15.0 {
+                    theme.color(theme.red)
+                } else {
+                    theme.text()
+                },
+            ),
         ]));
         if let Some(at) = window.resets_at {
             let left = relative_time(now_ms(), at);
@@ -819,6 +825,12 @@ pub fn draw(frame: &mut Frame, app: &App, state: &mut State) -> Rect {
 }
 
 impl App {
+    pub fn limits_shown(&self) -> bool {
+        self.overlays
+            .iter()
+            .any(|o| matches!(o, Overlay::Usage { state, .. } if state.view == View::Limits))
+    }
+
     /// Reads the history for the chosen range and the current limits.
     pub fn load_usage(&mut self) {
         let Some(days) = self.overlays.iter().find_map(|o| match o {
@@ -827,7 +839,6 @@ impl App {
         }) else {
             return;
         };
-        self.usage = None;
         self.usage_history = None;
         self.query_usage(days);
     }
@@ -853,6 +864,9 @@ impl App {
             }
             Target::Range(_) => {}
             Target::View(view) => {
+                if view == View::Limits {
+                    self.limits_asked = None;
+                }
                 state.view = view;
                 state.scroll = 0;
             }
