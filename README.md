@@ -60,7 +60,19 @@ Remove those too:
 curl -fsSL https://get.eshayat.com/e3code/scripts/uninstall.sh | sh -s -- --purge
 ```
 
-On Windows, remove `e3code.exe` from the install directory.
+On Windows, close e3code and run this in PowerShell:
+
+```powershell
+irm https://get.eshayat.com/e3code/scripts/uninstall.ps1 | iex
+```
+
+To also remove your saved sign-in, settings and themes:
+
+```powershell
+& ([scriptblock]::Create((irm https://get.eshayat.com/e3code/scripts/uninstall.ps1))) -Purge
+```
+
+From a checkout, run `.\scripts\uninstall.ps1` with optional `-Purge`.
 
 T3 Code and your threads in `~/.t3` are never touched.
 
