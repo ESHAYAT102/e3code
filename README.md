@@ -111,7 +111,7 @@ The mouse works throughout: click, scroll, and right-click for menus.
 | `ctrl+←` / `ctrl+→` | Move by word |
 | `ctrl+backspace` | Delete a word |
 | `ctrl+tab` / `ctrl+shift+tab` | Next / previous thread in the sidebar |
-| `ctrl+q` | Toggle the sidebar (in a narrow window, switch between list and chat) |
+| `ctrl+q` or `ctrl+b` | Toggle the sidebar (in a narrow window, switch between list and chat) |
 | Drag the sidebar's edge | Resize the sidebar |
 | `ctrl+d` | View changes |
 | ``ctrl+` `` | Open or close the terminal |

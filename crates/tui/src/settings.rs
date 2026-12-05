@@ -397,7 +397,7 @@ fn settings(app: &App) -> Vec<Setting> {
         ("ctrl+n", "New thread"),
         ("ctrl+f", "Search threads"),
         ("ctrl+o", "Choose model"),
-        ("ctrl+q", "Toggle sidebar"),
+        ("ctrl+q / ctrl+b", "Toggle sidebar"),
         ("ctrl+s", "Stash prompt"),
         ("ctrl+shift+s", "Settle or un-settle thread"),
         ("ctrl+enter", "Send now to the running agent"),

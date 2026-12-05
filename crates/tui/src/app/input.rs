@@ -126,7 +126,7 @@ impl App {
                 KeyCode::Char('e') if self.editor.is_empty() => Act::EffortMenu,
                 KeyCode::Char('d') => Act::Diff,
                 KeyCode::Char('t') => Act::Shell,
-                KeyCode::Char('q') => Act::ToggleSidebar,
+                KeyCode::Char('q' | 'b') => Act::ToggleSidebar,
                 KeyCode::Char('s') if !shift => Act::StashDraft,
                 // ctrl+g too, for terminals that cannot tell ctrl+enter from enter.
                 KeyCode::Enter | KeyCode::Char('g') => Act::Send(SendMode::Steer),
