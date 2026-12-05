@@ -123,6 +123,7 @@ To add a project on another machine, choose **Add project** and pick the machine
 - Right-click menus, message queue, steering, approvals and questions
 - Cite, reply to and fork from responses
 - Terminals under the chat, the same server-side shells as the app
+- Local file sidebar with Yazi and Neovim. Press `F7` to toggle it, or click a local Markdown file or folder link in a response. Relative links resolve from the thread's checkout. Neovim opens files read-only, and closing it returns to Yazi if the browser was already open. Install `yazi` and `nvim` on the machine running e3code.
 - Model picker with favorites and effort levels
 - Prompt stash, prompt history and per-thread drafts
 - Image paste, file browser, `@` files, `$` skills and `/` commands
@@ -159,6 +160,7 @@ The mouse works throughout: click, scroll, and right-click for menus.
 | `ctrl+d` | View changes |
 | ``ctrl+` `` | Open or close the terminal |
 | `ctrl+t` | Open a local shell |
+| `F7` | Toggle the local file sidebar |
 | `ctrl+r` | Show reasoning |
 | `ctrl+u` | Load earlier messages |
 | `ctrl+c ctrl+c` | Quit |

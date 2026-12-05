@@ -90,17 +90,41 @@ pub fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 pub fn wrap(spans: &[(String, Style)], max: usize, indent: &str) -> Vec<Line<'static>> {
+    wrap_tagged(
+        spans
+            .iter()
+            .map(|(text, style)| (text.as_str(), *style, ())),
+        max,
+        indent,
+    )
+    .into_iter()
+    .map(|spans| {
+        Line::from(
+            spans
+                .into_iter()
+                .map(|(text, style, ())| Span::styled(text, style))
+                .collect::<Vec<_>>(),
+        )
+    })
+    .collect()
+}
+
+pub fn wrap_tagged<'a, T: Copy + Default + PartialEq>(
+    spans: impl IntoIterator<Item = (&'a str, Style, T)>,
+    max: usize,
+    indent: &str,
+) -> Vec<Vec<(String, Style, T)>> {
     let max = max.max(width(indent) + 4);
-    let mut lines: Vec<Vec<(String, Style)>> = vec![Vec::new()];
+    let mut lines: Vec<Vec<(String, Style, T)>> = vec![Vec::new()];
     let mut used = 0;
-    let push = |lines: &mut Vec<Vec<(String, Style)>>, text: &str, style: Style| {
+    let push = |lines: &mut Vec<Vec<(String, Style, T)>>, text: &str, style: Style, tag: T| {
         let line = lines.last_mut().expect("at least one line");
         match line.last_mut() {
-            Some((last, s)) if *s == style => last.push_str(text),
-            _ => line.push((text.to_string(), style)),
+            Some((last, s, t)) if *s == style && *t == tag => last.push_str(text),
+            _ => line.push((text.to_string(), style, tag)),
         }
     };
-    for (text, style) in spans {
+    for (text, style, tag) in spans {
         for (index, part) in text.split('\n').enumerate() {
             if index > 0 {
                 lines.push(Vec::new());
@@ -109,7 +133,7 @@ pub fn wrap(spans: &[(String, Style)], max: usize, indent: &str) -> Vec<Line<'st
             for word in part.split_inclusive(' ') {
                 let w = width(word.trim_end());
                 if used + w > max && used > width(indent) {
-                    lines.push(vec![(indent.to_string(), Style::new())]);
+                    lines.push(vec![(indent.to_string(), Style::new(), T::default())]);
                     used = width(indent);
                 }
                 // A word wider than the line is split by columns.
@@ -119,26 +143,16 @@ pub fn wrap(spans: &[(String, Style)], max: usize, indent: &str) -> Vec<Line<'st
                         if c == ' ' {
                             continue;
                         }
-                        lines.push(vec![(indent.to_string(), Style::new())]);
+                        lines.push(vec![(indent.to_string(), Style::new(), T::default())]);
                         used = width(indent);
                     }
-                    push(&mut lines, c.encode_utf8(&mut [0; 4]), *style);
+                    push(&mut lines, c.encode_utf8(&mut [0; 4]), style, tag);
                     used += w;
                 }
             }
         }
     }
     lines
-        .into_iter()
-        .map(|spans| {
-            Line::from(
-                spans
-                    .into_iter()
-                    .map(|(t, s)| Span::styled(t, s))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect()
 }
 
 pub fn relative_time(then: i64, now: i64) -> String {

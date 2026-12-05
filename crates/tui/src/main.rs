@@ -3,6 +3,7 @@ mod anim;
 mod app;
 mod browser;
 mod editor;
+mod file_pane;
 mod herdr;
 mod markdown;
 mod mentions;
@@ -211,6 +212,7 @@ fn run(client: e3_core::Client, mut herdr: Option<herdr::Herdr>) -> std::io::Res
             app.pasted(clip);
             dirty = true;
         }
+        dirty |= app.files.poll();
         app.tick();
         if dirty && let Some(herdr) = &mut herdr {
             herdr.update(&app);

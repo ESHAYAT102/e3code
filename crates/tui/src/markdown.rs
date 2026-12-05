@@ -1,5 +1,5 @@
 //! Markdown to wrapped terminal lines. Code keeps its own colour and no background.
-use crate::text::{sanitize, truncate, width, wrap};
+use crate::text::{sanitize, truncate, width, wrap_tagged};
 use crate::theme::Theme;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
@@ -8,13 +8,20 @@ use ratatui::text::{Line, Span};
 #[derive(Default)]
 struct Out {
     lines: Vec<Line<'static>>,
-    spans: Vec<(String, Style)>,
+    spans: Vec<(String, Style, Option<usize>)>,
+    links: Vec<Link>,
+    destinations: Vec<String>,
+    active_link: Option<usize>,
     lists: Vec<Option<u64>>,
     quote: usize,
     marker: String,
 }
 
 impl Out {
+    fn push(&mut self, text: String, style: Style) {
+        self.spans.push((text, style, self.active_link));
+    }
+
     fn flush(&mut self, max: usize, theme: &Theme) {
         if self.spans.is_empty() && self.marker.is_empty() {
             return;
@@ -29,16 +36,38 @@ impl Out {
         };
         let mut spans = std::mem::take(&mut self.spans);
         if !marker.is_empty() {
-            spans.insert(0, (format!("{depth}{marker}"), theme.accent()));
+            spans.insert(0, (format!("{depth}{marker}"), theme.accent(), None));
         } else if !hang.is_empty() {
-            spans.insert(0, (hang.clone(), Style::new()));
+            spans.insert(0, (hang.clone(), Style::new(), None));
         }
-        for mut line in wrap(&spans, max.saturating_sub(width(&bar)), &hang) {
+        for line in wrap_tagged(
+            spans
+                .iter()
+                .map(|(text, style, link)| (text.as_str(), *style, *link)),
+            max.saturating_sub(width(&bar)),
+            &hang,
+        ) {
+            let mut column = width(&bar);
+            let mut rendered = Vec::new();
             if !bar.is_empty() {
-                line.spans
-                    .insert(0, Span::styled(bar.clone(), theme.faint()));
+                rendered.push(Span::styled(bar.clone(), theme.faint()));
             }
-            self.lines.push(line);
+            for (text, style, link) in line {
+                let cells = width(&text);
+                if let Some(link) = link
+                    && cells > 0
+                {
+                    self.links.push(Link {
+                        line: self.lines.len(),
+                        column,
+                        width: cells,
+                        destination: self.destinations[link].clone(),
+                    });
+                }
+                column += cells;
+                rendered.push(Span::styled(text, style));
+            }
+            self.lines.push(Line::from(rendered));
         }
     }
 
@@ -80,19 +109,26 @@ fn command(language: &str, text: &str) -> Option<String> {
     (!run.trim().is_empty()).then_some(run)
 }
 
-pub fn render(source: &str, max: usize, theme: &Theme) -> Vec<Line<'static>> {
-    render_code(source, max, theme).0
+pub struct Link {
+    pub line: usize,
+    pub column: usize,
+    pub width: usize,
+    pub destination: String,
 }
 
-/// `render`, also saying where the code blocks are.
-pub fn render_code(source: &str, max: usize, theme: &Theme) -> (Vec<Line<'static>>, Vec<Code>) {
+pub struct Rendered {
+    pub lines: Vec<Line<'static>>,
+    pub code: Vec<Code>,
+    pub links: Vec<Link>,
+}
+
+pub fn render(source: &str, max: usize, theme: &Theme) -> Rendered {
     let mut blocks = Vec::new();
     let mut open: Option<(usize, String)> = None;
     let source = sanitize(source);
     let mut out = Out::default();
     let mut style = vec![theme.text()];
     let mut code: Option<String> = None;
-    let mut link: Option<String> = None;
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     for event in Parser::new_ext(&source, options) {
@@ -107,7 +143,8 @@ pub fn render_code(source: &str, max: usize, theme: &Theme) -> (Vec<Line<'static
                 Tag::Emphasis => style.push(current.add_modifier(Modifier::ITALIC)),
                 Tag::Strikethrough => style.push(current.add_modifier(Modifier::CROSSED_OUT)),
                 Tag::Link { dest_url, .. } => {
-                    link = Some(dest_url.to_string());
+                    out.active_link = Some(out.destinations.len());
+                    out.destinations.push(dest_url.to_string());
                     style.push(theme.color(theme.blue).add_modifier(Modifier::UNDERLINED));
                 }
                 Tag::BlockQuote(_) => {
@@ -159,12 +196,7 @@ pub fn render_code(source: &str, max: usize, theme: &Theme) -> (Vec<Line<'static
                 }
                 TagEnd::Link => {
                     style.pop();
-                    if let Some(url) = link.take()
-                        && url.starts_with("http")
-                        && out.spans.last().is_some_and(|(t, _)| *t != url)
-                    {
-                        out.spans.push((format!(" ({url})"), theme.faint()));
-                    }
+                    out.active_link = None;
                 }
                 TagEnd::BlockQuote(_) => {
                     out.flush(max, theme);
@@ -221,26 +253,31 @@ pub fn render_code(source: &str, max: usize, theme: &Theme) -> (Vec<Line<'static
                     out.lines.push(Line::styled("╰─", theme.faint()));
                     out.gap();
                 }
-                TagEnd::TableCell => out.spans.push((" │ ".into(), theme.faint())),
+                TagEnd::TableCell => out.push(" │ ".into(), theme.faint()),
                 _ => {}
             },
             Event::Text(text) => match code.as_mut() {
                 Some(buffer) => buffer.push_str(&text),
-                None => out.spans.push((text.to_string(), current)),
+                None => out.push(text.to_string(), current),
             },
-            Event::Code(text) => out
-                .spans
-                .push((text.to_string(), theme.color(theme.yellow))),
-            Event::SoftBreak => out.spans.push((" ".into(), current)),
-            Event::HardBreak => out.spans.push(("\n".into(), current)),
-            Event::TaskListMarker(done) => out
-                .spans
-                .push((if done { "☑ " } else { "☐ " }.into(), theme.accent())),
+            Event::Code(text) => {
+                let style = if out.active_link.is_some() {
+                    current
+                } else {
+                    theme.color(theme.yellow)
+                };
+                out.push(text.to_string(), style);
+            }
+            Event::SoftBreak => out.push(" ".into(), current),
+            Event::HardBreak => out.push("\n".into(), current),
+            Event::TaskListMarker(done) => {
+                out.push(if done { "☑ " } else { "☐ " }.into(), theme.accent())
+            }
             Event::Rule => out
                 .lines
                 .push(Line::styled("─".repeat(max.min(40)), theme.faint())),
             Event::Html(text) | Event::InlineHtml(text) => {
-                out.spans.push((text.to_string(), theme.muted()))
+                out.push(text.to_string(), theme.muted())
             }
             _ => {}
         }
@@ -249,7 +286,11 @@ pub fn render_code(source: &str, max: usize, theme: &Theme) -> (Vec<Line<'static
     while out.lines.last().is_some_and(|l| l.width() == 0) {
         out.lines.pop();
     }
-    (out.lines, blocks)
+    Rendered {
+        lines: out.lines,
+        code: blocks,
+        links: out.links,
+    }
 }
 
 #[cfg(test)]
@@ -257,9 +298,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wrapped_link_tracks_display_cells_and_keeps_its_destination() {
+        let theme = crate::theme::load_all(std::path::Path::new("/nonexistent")).remove(0);
+        let output = render("> [界界界界界界界](../README.md)", 10, &theme);
+        let ranges: Vec<_> = output
+            .links
+            .iter()
+            .map(|link| {
+                (
+                    link.line,
+                    link.column,
+                    link.width,
+                    link.destination.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ranges,
+            [(0, 2, 8, "../README.md"), (1, 2, 6, "../README.md")]
+        );
+    }
+
+    #[test]
     fn renders_lists_code_and_quotes() {
         let theme = crate::theme::load_all(std::path::Path::new("/nonexistent")).remove(0);
         let text: Vec<String> = render("# T\n\n- a\n- b\n\n```rs\nx\n```\n> q", 40, &theme)
+            .lines
             .iter()
             .map(|l| l.to_string())
             .collect();

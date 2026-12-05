@@ -191,6 +191,7 @@ impl App {
             item("Revert to checkpoint", Act::RevertMenu),
             item("Toggle terminal", Act::ToggleTerminal).detail("ctrl+`"),
             item("Open local shell", Act::Shell).detail("ctrl+t"),
+            item("Toggle file sidebar", Act::ToggleFiles).detail("F7"),
             item("Git: status", Act::GitStatus),
             item("Git: pull", Act::GitPull),
             item("Git: branches", Act::BranchMenu),
@@ -240,6 +241,8 @@ impl App {
     pub fn run(&mut self, act: Act) {
         let at = self.mouse;
         match act {
+            Act::ToggleFiles => self.toggle_files(),
+            Act::OpenLocalLink(destination) => self.open_local_link(&destination),
             Act::Nothing => {}
             Act::Quit => self.quit = true,
             Act::ToggleTerminal => self.toggle_terminal(),

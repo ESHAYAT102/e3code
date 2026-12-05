@@ -433,8 +433,14 @@ impl App {
                 if star {
                     self.toggle_favorite(&choice);
                 } else {
-                    self.overlays.pop();
-                    self.run(Act::SetModel(selection(&choice)));
+                    if let Some(Overlay::Models { state, .. }) = self.overlays.last_mut() {
+                        state.cursor = index;
+                    }
+                    if self.selection_model().is_none_or(|current| {
+                        current.instance_id != choice.instance || current.model != choice.slug
+                    }) {
+                        self.run(Act::SetModel(selection(&choice)));
+                    }
                 }
             }
             Target::Option(next) => self.run(Act::SetModel(next)),

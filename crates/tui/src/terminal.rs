@@ -47,7 +47,7 @@ pub struct Pane {
 }
 
 /// What the shell is asking the terminal, which a terminal has to answer.
-fn replies(output: &str, cursor: (u16, u16)) -> Vec<String> {
+pub(crate) fn replies(output: &str, cursor: (u16, u16)) -> Vec<String> {
     let mut out = Vec::new();
     if output.contains("\x1b[6n") {
         out.push(format!("\x1b[{};{}R", cursor.0 + 1, cursor.1 + 1));
@@ -493,7 +493,7 @@ fn color(color: vt100::Color) -> Color {
     }
 }
 
-fn row(screen: &vt100::Screen, y: u16, cols: u16) -> Line<'static> {
+pub(crate) fn row(screen: &vt100::Screen, y: u16, cols: u16) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     for x in 0..cols {
         let Some(cell) = screen.cell(y, x) else {

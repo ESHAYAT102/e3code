@@ -6,6 +6,9 @@ use ratatui::crossterm::event::{
 
 impl App {
     pub fn paste(&mut self, text: &str) {
+        if self.files.focused && self.files.open && self.overlays.is_empty() {
+            return self.files.paste(text);
+        }
         if self.terminal.focused && self.overlays.is_empty() && self.terminal_open() {
             return self.terminal_paste(text);
         }
@@ -39,6 +42,12 @@ impl App {
     pub fn key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.overlays.is_empty() {
+            if key.code == KeyCode::F(7) {
+                return self.toggle_files();
+            }
+            if self.files.focused && self.files.open {
+                return self.files.key(key);
+            }
             if crate::terminal::is_toggle(key) && !self.list_shown() {
                 return self.toggle_terminal();
             }
@@ -421,6 +430,18 @@ impl App {
                 return self.save_config();
             }
             _ => {}
+        }
+        let in_files = self.files.open && self.files.area.contains(at);
+        if matches!(event.kind, MouseEventKind::Down(_)) {
+            self.files.focused = in_files;
+            if in_files {
+                self.selection = None;
+                self.sidebar_focus = false;
+                self.terminal.focused = false;
+            }
+        }
+        if in_files {
+            return self.files.mouse(event);
         }
         let in_terminal = self.terminal_open() && self.terminal.area.contains(at);
         if matches!(event.kind, MouseEventKind::Down(_)) {

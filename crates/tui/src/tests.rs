@@ -390,6 +390,76 @@ fn every_response_has_copy_fork_and_reply_buttons() {
 }
 
 #[test]
+fn model_switch_shows_the_pending_and_recorded_handoff_in_the_transcript() {
+    let (mut app, _) = sample();
+    let mut view = app.view.clone().unwrap();
+    let from = ModelSelection {
+        instance_id: "codex".into(),
+        model: "gpt-6.2-sol".into(),
+        ..Default::default()
+    };
+    let to = view.summary.model.clone();
+    view.last_run_model = Some(from.clone());
+    app.event(Event::Thread(Box::new(view.clone())));
+    let mut terminal = large();
+    assert!(
+        screen(&mut app, &mut terminal)
+            .contains("Context handoff pending · gpt-6.2-sol → Sonnet 5.5")
+    );
+
+    view.last_run_model = Some(to.clone());
+    view.items.push(Item {
+        id: "handoff".into(),
+        kind: ItemKind::ContextHandoff {
+            from: vec![from],
+            to,
+        },
+        ..Default::default()
+    });
+    app.event(Event::Thread(Box::new(view)));
+    let text = screen(&mut app, &mut terminal);
+    assert!(text.contains("Context handoff · gpt-6.2-sol → Sonnet 5.5"));
+    assert!(!text.contains("Context handoff pending"));
+}
+
+#[test]
+fn hovering_markdown_links_shows_the_destination_under_the_pointer() {
+    let (mut app, _) = sample();
+    let mut view = app.view.clone().unwrap();
+    view.items[1].kind = ItemKind::Assistant {
+        text: "Open [the binary](/home/esh/bin/e3code) or [the README](https://example.org/docs)."
+            .into(),
+        streaming: false,
+    };
+    app.event(Event::Thread(Box::new(view)));
+    let mut terminal = large();
+    let text = screen(&mut app, &mut terminal);
+    assert!(!text.contains("/home/esh/bin/e3code") && !text.contains("https://example.org/docs"));
+
+    let (x, y) = find(&text, "the binary");
+    assert!(app.hits.iter().any(|hit| {
+        hit.rect.contains(ratatui::layout::Position::new(x, y))
+            && matches!(&hit.left, Some(Act::OpenLocalLink(path)) if path == "/home/esh/bin/e3code")
+    }));
+    let (x, y) = find(&text, "the README");
+    assert!(!app.hits.iter().any(|hit| {
+        hit.rect.contains(ratatui::layout::Position::new(x, y))
+            && matches!(&hit.left, Some(Act::OpenLocalLink(_)))
+    }));
+
+    for (label, destination) in [
+        ("the binary", "/home/esh/bin/e3code"),
+        ("the README", "https://example.org/docs"),
+    ] {
+        mouse(&mut app, MouseEventKind::Moved, find(&text, label));
+        assert!(screen(&mut app, &mut terminal).contains(destination));
+    }
+    mouse(&mut app, MouseEventKind::Moved, find(&text, "Open"));
+    let text = screen(&mut app, &mut terminal);
+    assert!(!text.contains("/home/esh/bin/e3code") && !text.contains("https://example.org/docs"));
+}
+
+#[test]
 fn both_paste_shortcuts_and_an_empty_terminal_paste_read_the_clipboard() {
     let (mut app, _commands) = sample();
     let both = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
@@ -417,6 +487,49 @@ fn compact_is_offered_only_when_a_large_claude_thread_has_gone_cold() {
     app.event(Event::Thread(Box::new(view)));
     assert!(app.compact_offer().is_none());
     assert!(!screen(&mut app, &mut large()).contains("Compact"));
+}
+
+#[test]
+fn selecting_a_model_keeps_the_picker_open() {
+    let (mut app, commands) = sample();
+    let mut provider = app.providers[0].clone();
+    provider.models.push(Model {
+        slug: "opus".into(),
+        name: "Opus".into(),
+        ..Default::default()
+    });
+    provider.models.push(Model {
+        slug: "haiku".into(),
+        name: "Haiku".into(),
+        ..Default::default()
+    });
+    app.event(Event::Providers(vec![provider]));
+    let mut terminal = large();
+    screen(&mut app, &mut terminal);
+    app.run(Act::ModelMenu);
+    let text = screen(&mut app, &mut terminal);
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        find(&text, "Opus"),
+    );
+    assert!(matches!(app.overlays.last(), Some(Overlay::Models { .. })));
+    app.key(KeyEvent::from(KeyCode::Down));
+    app.key(KeyEvent::from(KeyCode::Enter));
+    assert!(matches!(app.overlays.last(), Some(Overlay::Models { .. })));
+    let models: Vec<_> = commands
+        .try_iter()
+        .filter_map(|command| match command {
+            Command::Thread {
+                action: ThreadAction::SetModel(model),
+                ..
+            } => Some(model.model),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(models, ["opus", "haiku"]);
+    app.key(KeyEvent::from(KeyCode::Esc));
+    assert!(app.overlays.is_empty());
 }
 
 #[test]
@@ -479,7 +592,7 @@ fn the_model_picker_opens_on_favorites_and_toggles_them() {
     assert!(commands.try_iter().any(
         |c| matches!(c, Command::Thread { action: ThreadAction::SetModel(m), .. } if m.model == "m39")
     ));
-    assert!(app.overlays.is_empty());
+    assert!(matches!(app.overlays.last(), Some(Overlay::Models { .. })));
 }
 
 #[test]

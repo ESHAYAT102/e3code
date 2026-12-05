@@ -900,6 +900,13 @@ impl Detail {
             loading: !self.ready() && error.is_none(),
             error,
             has_earlier: self.has_earlier,
+            last_run_model: self
+                .runs
+                .values()
+                .filter(|run| !run["startedAt"].is_null() && run["status"] != "rolled_back")
+                .max_by_key(|run| run["ordinal"].as_u64())
+                .map(|run| model(&run["modelSelection"]))
+                .filter(|selection| !selection.model.is_empty()),
             items: self.items(),
             subagents: self.running_subagents(shell),
             queued: queued
@@ -1031,7 +1038,31 @@ impl Detail {
                 }
                 _ => {}
             }
+            let model_switch = matches!(&rendered.kind, ItemKind::User { .. })
+                .then(|| {
+                    (
+                        model(&item["modelSwitch"]["from"]),
+                        model(&item["modelSwitch"]["to"]),
+                    )
+                })
+                .filter(|(from, to)| {
+                    !from.instance_id.is_empty()
+                        && from.instance_id == to.instance_id
+                        && !from.model.is_empty()
+                        && !to.model.is_empty()
+                        && from.model != to.model
+                });
+            let switch_id = model_switch
+                .as_ref()
+                .map(|_| format!("{}:model-switch", rendered.id));
             items.push(rendered);
+            if let (Some(id), Some((from, to))) = (switch_id, model_switch) {
+                items.push(Item {
+                    id,
+                    kind: ItemKind::ModelSwitch { from, to },
+                    ..Default::default()
+                });
+            }
         }
         items.reverse();
         items
@@ -1381,6 +1412,27 @@ fn render(item: &Value) -> Option<Item> {
             text: string(&item["text"]),
             streaming: item["streaming"] == true,
         },
+        "handoff" => {
+            let mut from: Vec<_> = values(&item["fromModelSelections"]).map(model).collect();
+            if from.is_empty() {
+                from.extend(
+                    values(&item["fromProviderInstanceIds"])
+                        .filter_map(Value::as_str)
+                        .map(|instance| ModelSelection {
+                            instance_id: instance.into(),
+                            ..Default::default()
+                        }),
+                );
+            }
+            ItemKind::ContextHandoff {
+                from,
+                to: ModelSelection {
+                    instance_id: string(&item["toProviderInstanceId"]),
+                    model: string(&item["toModel"]),
+                    ..Default::default()
+                },
+            }
+        }
         "reasoning" => ItemKind::Reasoning {
             text: string(&item["text"]),
         },
@@ -1458,6 +1510,34 @@ fn render(item: &Value) -> Option<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_handoff_items_without_exposing_the_context_summary() {
+        let handoff = json!({
+            "id":"handoff", "type":"handoff", "ordinal":2, "status":"completed",
+            "fromModelSelections":[{"instanceId":"codex","model":"gpt-6.2-sol"}],
+            "toProviderInstanceId":"claudeAgent", "toModel":"claude-sonnet-5-5",
+            "summary":"Internal handoff context"
+        });
+        let mut detail = Detail::default();
+        detail.apply(json!({"kind":"snapshot","snapshotSequence":1,"projection":{
+            "thread":{"id":"thread"},
+            "runs":[
+                {"id":"old","ordinal":1,"startedAt":"2026-12-05T12:00:00Z","modelSelection":{"instanceId":"codex","model":"gpt-6.2-sol"}},
+                {"id":"queued","ordinal":2,"status":"queued","modelSelection":{"instanceId":"claudeAgent","model":"claude-sonnet-5-5"}}
+            ],
+            "visibleTurnItems":[{"sourceThreadId":"thread","visibility":"local","item":handoff}]
+        }}));
+        let view = detail.view("thread", None, None);
+        assert_eq!(view.last_run_model.unwrap().model, "gpt-6.2-sol");
+        assert!(
+            matches!(&view.items[0].kind, ItemKind::ContextHandoff { from, to }
+            if from[0].model == "gpt-6.2-sol" && to.model == "claude-sonnet-5-5")
+        );
+
+        detail.apply(json!({"sequence":2,"event":{"type":"turn-item.updated","payload":handoff}}));
+        assert_eq!(detail.items().len(), 1);
+    }
 
     #[test]
     fn subagent_cards_and_banner_follow_projection_updates_outside_the_timeline_window() {

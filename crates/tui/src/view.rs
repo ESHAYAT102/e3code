@@ -52,6 +52,18 @@ pub fn plain_item(item: &Item) -> String {
         ItemKind::Plan { markdown } => markdown.clone(),
         ItemKind::Error { message } | ItemKind::Notice { message } => message.clone(),
         ItemKind::Subagent(subagent) => subagent.title.clone(),
+        ItemKind::ContextHandoff { from, to } => {
+            handoff_label("Context handoff", from, to, |selection| {
+                if selection.model.is_empty() {
+                    selection.instance_id.clone()
+                } else {
+                    selection.model.clone()
+                }
+            })
+        }
+        ItemKind::ModelSwitch { from, to } => {
+            format!("Model changed · {} → {}", from.model, to.model)
+        }
         ItemKind::Divider => String::new(),
     }
 }
@@ -88,7 +100,7 @@ pub fn diff_lines(diff: &str, theme: &Theme) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn hit(app: &mut App, rect: Rect, left: Option<Act>, right: Option<Context>) {
+pub(crate) fn hit(app: &mut App, rect: Rect, left: Option<Act>, right: Option<Context>) {
     app.hits.push(Hit { rect, left, right });
 }
 
@@ -193,14 +205,34 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.screen_width = area.width;
     app.rendered.area = Rect::default();
     app.terminal.area = Rect::default();
+    app.files.area = Rect::default();
+    let files = fits && !list && app.files.open;
+    let remaining = area.width - app.side;
+    if files && remaining < 66 {
+        crate::file_pane::draw(frame, app, area);
+        crate::popup::draw(frame, app);
+        return;
+    }
     if app.side > 0 {
         sidebar(frame, app, Rect::new(0, 0, app.side, area.height));
     }
-    let main = Rect::new(app.side, 0, area.width - app.side, area.height);
+    let files_width = if files {
+        (remaining / 2).clamp(30, 62)
+    } else {
+        0
+    };
+    let main = Rect::new(app.side, 0, remaining - files_width, area.height);
     if !fits || (!list && main.width < 20) {
         put(frame, main, Line::raw("Make the terminal larger."));
     } else if !list {
         main_pane(frame, app, main);
+    }
+    if files {
+        crate::file_pane::draw(
+            frame,
+            app,
+            Rect::new(main.right(), area.y, files_width, area.height),
+        );
     }
     crate::popup::draw(frame, app);
 }
@@ -666,7 +698,7 @@ fn header(frame: &mut Frame, app: &mut App, area: Rect) {
     let title = thread
         .as_ref()
         .map_or("New thread".to_string(), |t| t.1.clone());
-    let room = area.right().saturating_sub(x + 16);
+    let room = area.right().saturating_sub(x + 20);
     let title = one_line(&title, room.into());
     let rect = Rect::new(x, area.y, width(&title) as u16, 1);
     put(frame, rect, Line::styled(title, theme.bold()));
@@ -677,10 +709,11 @@ fn header(frame: &mut Frame, app: &mut App, area: Rect) {
             Some(Act::RenameThread(id.clone())),
             Some(Context::Thread(id)),
         );
-        let mut x = area.right().saturating_sub(13);
+        let mut x = area.right().saturating_sub(17);
         for (glyph, act) in [
             (" ≡ ", Act::Diff),
             (" ⬓ ", Act::ToggleTerminal),
+            (" ◨ ", Act::ToggleFiles),
             (" ⋯ ", Act::Palette),
         ] {
             let spans = vec![Span::styled(glyph, theme.muted())];
@@ -961,7 +994,69 @@ fn subagent_card(app: &App, subagent: &Subagent, max: usize) -> Vec<Line<'static
     ]
 }
 
-fn item_lines(app: &App, item: &Item, max: usize) -> Vec<Line<'static>> {
+fn handoff_label(
+    title: &str,
+    from: &[ModelSelection],
+    to: &ModelSelection,
+    name: impl Fn(&ModelSelection) -> String,
+) -> String {
+    let mut sources: Vec<_> = from
+        .iter()
+        .map(&name)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    sources.retain(|name| seen.insert(name.clone()));
+    let target = name(to);
+    match (sources.is_empty(), target.is_empty()) {
+        (false, false) => format!("{title} · {} → {target}", sources.join(", ")),
+        (true, false) => format!("{title} · {target}"),
+        _ => title.to_owned(),
+    }
+}
+
+fn handoff_lines(
+    app: &App,
+    title: &str,
+    from: &[ModelSelection],
+    to: &ModelSelection,
+    max: usize,
+) -> Vec<Line<'static>> {
+    let label = handoff_label(title, from, to, |selection| {
+        if let Some(model) = app.model(selection) {
+            model.name.clone()
+        } else if !selection.model.is_empty() {
+            selection.model.clone()
+        } else {
+            app.provider(&selection.instance_id).map_or_else(
+                || selection.instance_id.clone(),
+                |provider| provider.name.clone(),
+            )
+        }
+    });
+    centered_rule(&sanitize(&label), max, app.theme.faint())
+}
+
+/// `──── label ────` across the whole column, with the label in the middle.
+fn centered_rule(label: &str, max: usize, style: Style) -> Vec<Line<'static>> {
+    let room = max.saturating_sub(width(label) + 2);
+    if room < 4 {
+        return wrap(&[(label.to_owned(), style)], max, "")
+            .into_iter()
+            .map(Line::centered)
+            .collect();
+    }
+    let left = room / 2;
+    let text = format!("{} {label} {}", "─".repeat(left), "─".repeat(room - left));
+    vec![Line::styled(text, style)]
+}
+
+fn item_lines(
+    app: &App,
+    item: &Item,
+    max: usize,
+    links: &mut Vec<markdown::Link>,
+) -> Vec<Line<'static>> {
     let theme = &app.theme;
     let open = app.expanded.contains(&item.id);
     let mark = match item.status {
@@ -1088,7 +1183,7 @@ fn item_lines(app: &App, item: &Item, max: usize) -> Vec<Line<'static>> {
             out.push(blank);
             out
         }
-        ItemKind::Assistant { text, .. } => markdown::render(text, max, theme),
+        ItemKind::Assistant { text, .. } => markdown::render(text, max, theme).lines,
         ItemKind::Reasoning { text } => {
             if app.config.reasoning || open {
                 muted(text)
@@ -1140,20 +1235,25 @@ fn item_lines(app: &App, item: &Item, max: usize) -> Vec<Line<'static>> {
             })
             .collect(),
         ItemKind::Plan { markdown: plan } => {
-            let mut lines = vec![Line::styled("╭─ Proposed plan", theme.accent())];
             let body = markdown::render(plan, max.saturating_sub(2), theme);
-            lines.extend(body.into_iter().map(|mut l| {
-                l.spans.insert(0, Span::styled("│ ", theme.accent()));
-                l
+            links.extend(body.links.into_iter().map(|mut link| {
+                link.line += 1;
+                link.column += 2;
+                link
             }));
-            lines.push(Line::styled("╰─", theme.accent()));
-            lines
+            plan_lines(body.lines, theme)
         }
         ItemKind::Error { message } => {
             let text = format!("✕ {}", sanitize(message));
             wrap(&[(text, theme.color(theme.red))], max, "  ")
         }
         ItemKind::Notice { message } => wrap(&[(sanitize(message), theme.muted())], max, ""),
+        ItemKind::ContextHandoff { from, to } => {
+            handoff_lines(app, "Context handoff", from, to, max)
+        }
+        ItemKind::ModelSwitch { from, to } => {
+            handoff_lines(app, "Model changed", std::slice::from_ref(from), to, max)
+        }
         ItemKind::Divider => vec![Line::styled("── context compacted ──", theme.faint())],
         ItemKind::Subagent(subagent) => subagent_card(app, subagent, max),
     }
@@ -1268,6 +1368,60 @@ fn code_buttons(blocks: Vec<markdown::Code>, first: usize, buttons: &mut Vec<Met
     }
 }
 
+fn plan_lines(body: Vec<Line<'static>>, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::styled("╭─ Proposed plan", theme.accent())];
+    lines.extend(body.into_iter().map(|mut line| {
+        line.spans.insert(0, Span::styled("│ ", theme.accent()));
+        line
+    }));
+    lines.push(Line::styled("╰─", theme.accent()));
+    lines
+}
+
+fn link_tooltip(frame: &mut Frame, app: &App, area: Rect, top: usize, links: &[markdown::Link]) {
+    if !area.contains(app.mouse)
+        || !app.overlays.is_empty()
+        || app.selection.is_some_and(|selection| selection.dragging)
+    {
+        return;
+    }
+    let line = top + usize::from(app.mouse.y - area.y);
+    let column = usize::from(app.mouse.x - area.x);
+    let Some(link) = links.iter().find(|link| {
+        link.line == line && (link.column..link.column + link.width).contains(&column)
+    }) else {
+        return;
+    };
+    let bounds = frame.area();
+    if bounds.width < 6 || area.height < 2 {
+        return;
+    }
+    let style = app.theme.text().bg(app.theme.popup);
+    let destination = sanitize(&link.destination).replace('\n', " ");
+    let rows = wrap(&[(destination, style)], usize::from(bounds.width - 2), "");
+    let above = app.mouse.y - area.y;
+    let below = area.bottom() - app.mouse.y - 1;
+    let height = rows.len().min(usize::from(above.max(below))) as u16;
+    let width = rows.iter().map(Line::width).max().unwrap_or(0) as u16 + 2;
+    let x = app.mouse.x.min(bounds.right() - width);
+    let y = if height <= below {
+        app.mouse.y + 1
+    } else {
+        app.mouse.y - height
+    };
+    let tip = Rect::new(x, y, width, height);
+    frame.render_widget(Clear, tip);
+    let rows = rows
+        .into_iter()
+        .take(usize::from(height))
+        .map(|mut line| {
+            line.spans.insert(0, Span::styled(" ", style));
+            line
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(rows).style(style), tip);
+}
+
 fn transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     if area.height == 0 {
         return;
@@ -1276,6 +1430,7 @@ fn transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut owners: Vec<Option<usize>> = Vec::new();
     let mut buttons = Vec::new();
+    let mut links = Vec::new();
     match app.view() {
         None => {
             let text = if app.selected.is_none() && app.connected {
@@ -1300,19 +1455,19 @@ fn transcript(frame: &mut Frame, app: &mut App, area: Rect) {
             owners.resize(lines.len(), None);
             let mut previous_tool = false;
             for row in timeline::rows(&view.items, skip, app.busy(), &app.expanded) {
+                let mut row_links = Vec::new();
                 let (index, rendered, is_tool) = match &row {
                     Entry::Item(index) => {
                         let entry = &view.items[*index];
                         let rendered = match &entry.kind {
                             ItemKind::Assistant { text, .. } => {
-                                let (rendered, blocks) =
-                                    markdown::render_code(text, area.width.into(), &theme);
-                                // A blank line may yet go in above this message.
-                                let gap = usize::from(!lines.is_empty());
-                                code_buttons(blocks, lines.len() + gap, &mut buttons);
-                                rendered
+                                let rendered = markdown::render(text, area.width.into(), &theme);
+                                let offset = lines.len() + usize::from(!lines.is_empty());
+                                code_buttons(rendered.code, offset, &mut buttons);
+                                row_links = rendered.links;
+                                rendered.lines
                             }
-                            _ => item_lines(app, entry, area.width.into()),
+                            _ => item_lines(app, entry, area.width.into(), &mut row_links),
                         };
                         let is_tool = matches!(
                             entry.kind,
@@ -1342,6 +1497,10 @@ fn transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                     lines.push(Line::default());
                     owners.push(None);
                 }
+                links.extend(row_links.into_iter().map(|mut link| {
+                    link.line += lines.len();
+                    link
+                }));
                 previous_tool = is_tool;
                 // Folded rows open on click.
                 if let Entry::Latest { key, .. } | Entry::Fold { key, .. } = &row {
@@ -1376,6 +1535,24 @@ fn transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                     owners.push(Some(index));
                     lines.push(line);
                 }
+            }
+            if let (Some(from), Some(to)) = (&view.last_run_model, app.selection_model())
+                && !to.model.is_empty()
+                && (from.instance_id != to.instance_id || from.model != to.model)
+            {
+                let label = if from.instance_id == to.instance_id {
+                    "Model change on next run"
+                } else {
+                    "Context handoff pending"
+                };
+                lines.push(Line::default());
+                lines.extend(handoff_lines(
+                    app,
+                    label,
+                    std::slice::from_ref(from),
+                    to,
+                    area.width.into(),
+                ));
             }
             // Between steps the agent is thinking and nothing else on screen moves.
             // A running step already animates, and one indicator is enough.
@@ -1440,6 +1617,31 @@ fn transcript(frame: &mut Frame, app: &mut App, area: Rect) {
         let spans = vec![Span::styled(label, theme.text().bg(theme.popup))];
         button(frame, app, x, area.bottom() - 1, spans, Act::ScrollBottom);
     }
+    if app.current_environment().is_empty() {
+        for link in &links {
+            if let Some(y) = link
+                .line
+                .checked_sub(top)
+                .filter(|y| *y < usize::from(area.height))
+                && crate::file_pane::is_local_link(&link.destination)
+            {
+                let rect = Rect::new(
+                    area.x + link.column as u16,
+                    area.y + y as u16,
+                    link.width as u16,
+                    1,
+                )
+                .intersection(area);
+                hit(
+                    app,
+                    rect,
+                    Some(Act::OpenLocalLink(link.destination.clone())),
+                    None,
+                );
+            }
+        }
+    }
+    link_tooltip(frame, app, area, top, &links);
 }
 
 fn highlight(line: &Line<'static>, start: usize, end: usize) -> Line<'static> {
@@ -1518,33 +1720,18 @@ fn styled_rows(text: &str, rows: &[String], atoms: &[String], theme: &Theme) -> 
         .collect()
 }
 
-/// The chosen level of the model's first multi-choice option, usually effort, as a
-/// signal meter: one bar per level, lit up to the chosen one.
-fn effort_bars(
-    theme: &Theme,
-    model: &Model,
-    chosen: &ModelSelection,
-) -> Option<Vec<Span<'static>>> {
-    const BARS: [&str; 7] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇"];
-    let option = model.options.iter().find(|o| o.choices.len() > 2)?;
-    let value = chosen.options.iter().find(|s| s.0 == option.id);
-    let level = option
+/// The chosen label for the model's first multi-choice option, usually effort.
+fn effort_label<'a>(model: &'a Model, chosen: &ModelSelection) -> Option<&'a str> {
+    let option = model
+        .options
+        .iter()
+        .find(|option| option.choices.len() > 2)?;
+    let value = chosen.options.iter().find(|entry| entry.0 == option.id);
+    option
         .choices
         .iter()
-        .position(|c| value.map_or(c.2, |v| v.1 == c.0))?;
-    let top = option.choices.len() - 1;
-    Some(
-        (0..=top)
-            .map(|i| {
-                let style = if i <= level {
-                    theme.accent()
-                } else {
-                    theme.faint()
-                };
-                Span::styled(BARS[i * (BARS.len() - 1) / top], style)
-            })
-            .collect(),
-    )
+        .find(|(choice, _, default)| value.map_or(*default, |entry| entry.1 == *choice))
+        .map(|(_, label, _)| label.as_str())
 }
 
 impl App {
@@ -1660,9 +1847,11 @@ fn composer(frame: &mut Frame, app: &mut App, area: Rect, chips: bool) {
             Span::styled(format!(" {}", one_line(name, 24)), theme.bold()),
         ];
         // One button for the model and its effort: the picker offers both.
-        if let Some(bars) = model.and_then(|m| effort_bars(&theme, m, &selection)) {
-            spans.push(Span::raw(" "));
-            spans.extend(bars);
+        if let Some(label) = model.and_then(|model| effort_label(model, &selection)) {
+            spans.push(Span::styled(
+                format!(" {}", one_line(label, 16)),
+                theme.accent(),
+            ));
         }
         right.push((spans, Act::ModelMenu));
     }

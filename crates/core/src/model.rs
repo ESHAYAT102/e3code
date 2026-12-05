@@ -335,6 +335,8 @@ pub struct ThreadView {
     pub loading: bool,
     pub error: Option<String>,
     pub has_earlier: bool,
+    /// Model of the most recent run that started in this thread.
+    pub last_run_model: Option<ModelSelection>,
     pub items: Vec<Item>,
     pub subagents: Vec<Subagent>,
     pub queued: Vec<QueuedMessage>,
@@ -522,6 +524,14 @@ pub enum ItemKind {
     },
     Error {
         message: String,
+    },
+    ContextHandoff {
+        from: Vec<ModelSelection>,
+        to: ModelSelection,
+    },
+    ModelSwitch {
+        from: ModelSelection,
+        to: ModelSelection,
     },
     #[default]
     Divider,
