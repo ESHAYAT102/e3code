@@ -1596,8 +1596,8 @@ fn composer(frame: &mut Frame, app: &mut App, area: Rect, chips: bool) {
         .selected
         .clone()
         .filter(|_| app.busy() && app.editor.is_empty())
-        .map(|id| ("■", Act::Thread(id, ThreadAction::Interrupt)));
-    let (glyph, act) = stop.unwrap_or(("↑", Act::Send(SendMode::Auto)));
+        .map(|id| (" ■ ", Act::Thread(id, ThreadAction::Interrupt)));
+    let (glyph, act) = stop.unwrap_or((" ↑ ", Act::Send(SendMode::Auto)));
     right.push((
         vec![Span::styled(
             glyph,
@@ -1608,14 +1608,12 @@ fn composer(frame: &mut Frame, app: &mut App, area: Rect, chips: bool) {
     let total: usize = right
         .iter()
         .map(|r| r.0.iter().map(Span::width).sum::<usize>() + 3)
-        .sum::<usize>()
-        + 2;
-    // The send arrow ends up one clear cell short of the side border.
+        .sum();
     let mut at = area.right().saturating_sub(total as u16 - 1).max(x + 11);
     let last = right.len() - 1;
     for (i, (spans, act)) in right.into_iter().enumerate() {
-        // Space around the send arrow is not part of it, so a click there does nothing.
-        at += 2 * u16::from(i == last);
+        // The send button sits one cell further right than the spacing alone puts it.
+        at += u16::from(i == last);
         let needed: usize = spans.iter().map(Span::width).sum();
         if usize::from(at) + needed >= usize::from(area.right()) {
             break;
