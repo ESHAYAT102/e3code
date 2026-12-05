@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod environments;
 mod input;
 mod menus;
+mod request;
+pub use request::{Form, Press, web};
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -96,6 +98,9 @@ pub enum Act {
     ChooseTerminal(String),
     CloseTerminal(String),
     AddProject,
+    FormFocus(usize),
+    FormPress(Press),
+    FormShow,
     /// Types a code block's commands into the thread's terminal and runs them.
     RunCode(String),
     /// The machines e3code works with.
@@ -442,6 +447,7 @@ pub struct App {
     pub environments: Vec<Environment>,
     /// The key of the machine the core was last told to focus on.
     pub focus: String,
+    pub form: Option<Form>,
     /// The text last sent to the open search, and whether its answer is still due.
     searched: Option<String>,
     searching: bool,
@@ -535,6 +541,7 @@ impl App {
             environments: Vec::new(),
             focus: String::new(),
             searched: None,
+            form: None,
             searching: false,
             projects: Vec::new(),
             sidebar: Sidebar::default(),
@@ -613,6 +620,7 @@ impl App {
     pub fn tick(&mut self) {
         self.sync_focus();
         self.live_search();
+        self.sync_form();
         const EVERY: Duration = Duration::from_secs(60);
         if self.limits_shown() && self.limits_asked.is_none_or(|at| at.elapsed() >= EVERY) {
             self.limits_asked = Some(Instant::now());
@@ -914,6 +922,7 @@ impl App {
             Event::Thread(view) => {
                 if Some(&view.thread_id) == self.selected.as_ref() {
                     self.view = Some(*view);
+                    self.sync_form();
                 }
             }
             Event::Stash(stash) => self.stash = stash,

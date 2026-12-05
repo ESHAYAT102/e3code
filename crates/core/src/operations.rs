@@ -208,6 +208,78 @@ async fn interrupt(rpc: &Rpc, id: &str, context: InterruptContext) -> Result<(),
     Ok(())
 }
 
+/// Cards are answered by their own calls, not by orchestration commands. Errors are
+/// worded here so that nothing typed can come back in one.
+async fn answer_request(
+    rpc: &Rpc,
+    thread: &str,
+    item: &str,
+    answer: RequestAnswer,
+) -> Result<(), String> {
+    let (method, input) = request_call(thread, item, answer)?;
+    rpc.call(method, input)
+        .await
+        .map(|_| ())
+        .map_err(|_| "Could not answer the request. It may already be closed.".into())
+}
+
+fn request_call(
+    thread: &str,
+    item: &str,
+    answer: RequestAnswer,
+) -> Result<(&'static str, Value), String> {
+    let mut input = json!({"threadId":thread, "turnItemId":item});
+    let method = match answer {
+        RequestAnswer::Save(values) => {
+            input["answer"] = match values.as_slice() {
+                [(name, secret)] if name.is_empty() => {
+                    json!({"type":"save","secret":secret.0.trim()})
+                }
+                _ => {
+                    let values: Map<String, Value> = values
+                        .into_iter()
+                        .map(|(name, secret)| (name, json!(secret.0.trim())))
+                        .collect();
+                    json!({"type":"save","values":values})
+                }
+            };
+            "secrets.answerRequest"
+        }
+        RequestAnswer::DeclineSecret => {
+            input["answer"] = json!({"type":"decline"});
+            "secrets.answerRequest"
+        }
+        RequestAnswer::Link { code, url, access } => {
+            let (origin, code) = crate::auth::pair_input(&code.0)
+                .map_err(|_| "That is not a pairing link or code".to_string())?;
+            let url = origin
+                .map(|origin| origin.origin().ascii_serialization())
+                .or(url)
+                .ok_or("Paste the whole pairing link; the agent named no address")?;
+            input["answer"] =
+                json!({"type":"link","urls":[url],"access":access,"pairingCode":code});
+            "peerLinks.answerRequest"
+        }
+        RequestAnswer::DeclineLink => {
+            input["answer"] = json!({"type":"decline"});
+            "peerLinks.answerRequest"
+        }
+        RequestAnswer::DeclineHandoff => "threadHandoff.cancel",
+        RequestAnswer::Feedback {
+            include_conversation,
+        } => {
+            input["answer"] = json!("send");
+            input["includeConversation"] = json!(include_conversation);
+            "agentFeedback.answerRequest"
+        }
+        RequestAnswer::DeclineFeedback => {
+            input["answer"] = json!("decline");
+            "agentFeedback.answerRequest"
+        }
+    };
+    Ok((method, input))
+}
+
 pub(crate) async fn thread_action(
     rpc: &Rpc,
     auth: &Auth,
@@ -218,8 +290,13 @@ pub(crate) async fn thread_action(
     interrupt_context: Option<InterruptContext>,
 ) -> Result<(), String> {
     use ThreadAction::*;
+    if let Request { item_id, answer } = action {
+        return answer_request(rpc, id, &item_id, answer).await;
+    }
     let empty = json!({});
     let (kind, payload) = match action {
+        // Answered above.
+        Request { .. } => return Ok(()),
         Rename(title) => ("thread.metadata.update", json!({"title":title.trim()})),
         RegenerateTitle => ("thread.metadata.update", json!({"regenerateTitle":true})),
         Pin => ("thread.pin", empty),
@@ -1077,5 +1154,33 @@ mod tests {
         assert_eq!(calls[2].1["threadId"], "parent");
         assert_eq!(calls[2].1["runId"], "run");
         assert_eq!(calls[2].1["subagentId"], "task");
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    #[test]
+    fn cards_are_answered_in_the_servers_shapes_and_secrets_never_print() {
+        let one = RequestAnswer::Save(vec![(String::new(), Secret("hunter2 ".into()))]);
+        assert!(!format!("{one:?}").contains("hunter2"));
+        let (method, input) = request_call("t", "i", one).unwrap();
+        assert_eq!(method, "secrets.answerRequest");
+        assert_eq!(input["answer"], json!({"type":"save","secret":"hunter2"}));
+        let two = RequestAnswer::Save(vec![
+            ("user".into(), Secret("a".into())),
+            ("pass".into(), Secret("b".into())),
+        ]);
+        let (_, input) = request_call("t", "i", two).unwrap();
+        assert_eq!(input["answer"]["values"], json!({"user":"a","pass":"b"}));
+        let bare = |url: Option<&str>| RequestAnswer::Link {
+            code: Secret("abc".into()),
+            url: url.map(Into::into),
+            access: "auto".into(),
+        };
+        assert!(request_call("t", "i", bare(None)).is_err());
+        let (_, input) = request_call("t", "i", bare(Some("https://box.example"))).unwrap();
+        assert_eq!(input["answer"]["pairingCode"], "abc");
     }
 }

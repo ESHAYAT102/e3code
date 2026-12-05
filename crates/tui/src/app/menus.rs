@@ -677,6 +677,17 @@ impl App {
                 self.notify("Copied.", false);
             }
             Act::RunCode(command) => self.run_in_terminal(command),
+            Act::FormFocus(index) => {
+                if let Some(form) = &mut self.form {
+                    form.focus = index;
+                }
+            }
+            Act::FormPress(press) => self.press(press),
+            Act::FormShow => {
+                if let Some(form) = &mut self.form {
+                    form.hidden = false;
+                }
+            }
             Act::CopyResponse(id) => {
                 if let Some((_, text)) = self.response(&id) {
                     let text = text.to_string();

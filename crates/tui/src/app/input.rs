@@ -12,6 +12,9 @@ impl App {
         if self.list_shown() && self.overlays.is_empty() {
             return;
         }
+        if self.form_shown() && self.overlays.is_empty() {
+            return self.form_paste(text);
+        }
         // Some terminals send an empty paste when the clipboard holds only an image.
         if text.is_empty() {
             self.paste_requested = true;
@@ -95,6 +98,9 @@ impl App {
                 }
                 return;
             }
+        }
+        if self.form_shown() && self.form_key(key) {
+            return;
         }
         // ctrl+enter sends even with suggestions open.
         if self.completion.is_some()

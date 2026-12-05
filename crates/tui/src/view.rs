@@ -568,7 +568,12 @@ fn main_pane(frame: &mut Frame, app: &mut App, mut area: Rect) {
             || !app.responses.is_empty(),
     );
     // Top border, text, chips, spacer, controls, bottom border.
-    let height = (rows.len() as u16).clamp(1, 8) + chips + 4;
+    let form = app.form_shown() && !hero;
+    let height = if form {
+        crate::request_card::height(app, column).min(area.height.saturating_sub(4))
+    } else {
+        (rows.len() as u16).clamp(1, 8) + chips + 4
+    };
     let lowest = area.bottom().saturating_sub(height + 1);
     let composer_y = if hero {
         (area.y + area.height / 2).min(lowest)
@@ -605,7 +610,11 @@ fn main_pane(frame: &mut Frame, app: &mut App, mut area: Rect) {
             }
         }
     }
-    composer(frame, app, composer_rect, chips > 0);
+    if form {
+        crate::request_card::draw(frame, app, composer_rect);
+    } else {
+        composer(frame, app, composer_rect, chips > 0);
+    }
     status(frame, app, Rect::new(x, area.bottom() - 1, column, 1));
     if let Some(last) = app
         .selection
@@ -796,6 +805,15 @@ fn docked_lines(app: &App, max: usize) -> Vec<(Line<'static>, Option<Act>)> {
             "  Type a number or an answer, then enter"
         };
         out.push((Line::styled(hint, theme.faint()), None));
+    }
+    if app.form.as_ref().is_some_and(|form| form.hidden) {
+        out.push((
+            Line::styled(
+                "◆ Input needed · click here to answer",
+                theme.color(theme.yellow),
+            ),
+            Some(Act::FormShow),
+        ));
     }
     for queued in view.queued.iter().take(4) {
         let text = format!(
@@ -1527,6 +1545,13 @@ fn effort_bars(
             })
             .collect(),
     )
+}
+
+impl App {
+    /// Makes `rect` clickable.
+    pub(crate) fn click(&mut self, rect: Rect, act: Act) {
+        hit(self, rect, Some(act), None);
+    }
 }
 
 fn composer(frame: &mut Frame, app: &mut App, area: Rect, chips: bool) {

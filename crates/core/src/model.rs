@@ -340,8 +340,89 @@ pub struct ThreadView {
     pub queued: Vec<QueuedMessage>,
     pub approvals: Vec<Approval>,
     pub questions: Vec<QuestionRequest>,
+    /// Cards the agent is waiting on: secrets, links, moves and feedback.
+    pub requests: Vec<InputRequest>,
     pub usage: Option<ContextUsage>,
     pub checkpoints: Vec<Checkpoint>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputRequest {
+    /// The turn item that asked.
+    pub id: String,
+    pub kind: RequestKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestKind {
+    Secret {
+        label: String,
+        reason: String,
+        url: Option<String>,
+        /// The agent's commands can read the value from a file.
+        file: bool,
+        /// A request for a single value has one field, named "".
+        fields: Vec<SecretField>,
+    },
+    Link {
+        url: Option<String>,
+        reason: String,
+        /// `read-only`, `approval-required`, `auto-accept-edits`, `auto`, `full-access`.
+        access: String,
+    },
+    /// The agent asked to move this thread to another machine.
+    Handoff { label: String },
+    Feedback {
+        /// (field, text) exactly as it would be sent.
+        report: Vec<(String, String)>,
+        has_conversation: bool,
+    },
+}
+
+impl Default for RequestKind {
+    fn default() -> Self {
+        Self::Handoff {
+            label: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretField {
+    pub name: String,
+    pub label: String,
+    pub placeholder: String,
+    /// Typed masked.
+    pub secret: bool,
+}
+
+/// A typed secret or pairing code. It never prints.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestAnswer {
+    /// (field name, value)
+    Save(Vec<(String, Secret)>),
+    /// A pairing link, or a bare code when the request named the address.
+    Link {
+        code: Secret,
+        url: Option<String>,
+        access: String,
+    },
+    Feedback {
+        include_conversation: bool,
+    },
+    DeclineSecret,
+    DeclineLink,
+    DeclineHandoff,
+    DeclineFeedback,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -617,6 +698,11 @@ pub enum ThreadAction {
     },
     DismissQuestions {
         request_id: String,
+    },
+    /// Answers a card in `ThreadView::requests`.
+    Request {
+        item_id: String,
+        answer: RequestAnswer,
     },
     Revert {
         checkpoint_id: String,

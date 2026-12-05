@@ -1308,3 +1308,51 @@ fn code_blocks_copy_and_run_in_the_thread_terminal() {
     let data: String = writes(&commands).into_iter().map(|w| w.1).collect();
     assert_eq!(data, "echo one\r");
 }
+
+#[test]
+fn a_secret_request_gets_a_masked_input() {
+    use e3_core::{InputRequest, RequestAnswer, RequestKind, SecretField};
+    let (mut app, commands) = sample();
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    app.view.as_mut().unwrap().requests = vec![InputRequest {
+        id: "item".into(),
+        kind: RequestKind::Secret {
+            label: "Sudo password".into(),
+            reason: "Install a package".into(),
+            url: None,
+            file: true,
+            fields: vec![SecretField {
+                name: String::new(),
+                label: "Sudo password".into(),
+                placeholder: "password".into(),
+                secret: true,
+            }],
+        },
+    }];
+    app.sync_form();
+    let shown = screen(&mut app, &mut terminal);
+    assert!(
+        shown.contains("Sudo password") && shown.contains("Save securely"),
+        "{shown}"
+    );
+    for c in "hunter2".chars() {
+        app.key(KeyCode::Char(c).into());
+    }
+    let shown = screen(&mut app, &mut terminal);
+    assert!(
+        shown.contains("•••••••") && !shown.contains("hunter2"),
+        "{shown}"
+    );
+    app.key(KeyCode::Esc.into());
+    assert!(screen(&mut app, &mut terminal).contains("click here to answer"));
+    app.press(crate::app::Press::Reveal);
+    app.form.as_mut().unwrap().hidden = false;
+    assert!(screen(&mut app, &mut terminal).contains("hunter2"));
+    app.key(KeyCode::Enter.into());
+    let sent: Vec<_> = commands.try_iter().collect();
+    assert!(
+        format!("{sent:?}").contains("Request") && !format!("{sent:?}").contains("hunter2"),
+        "{sent:?}"
+    );
+    let _ = RequestAnswer::DeclineSecret;
+}

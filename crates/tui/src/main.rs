@@ -10,6 +10,7 @@ mod paste;
 mod picker;
 mod popup;
 mod projects;
+mod request_card;
 mod settings;
 mod terminal;
 #[cfg(test)]

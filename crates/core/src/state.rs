@@ -51,6 +51,70 @@ fn model(value: &Value) -> ModelSelection {
     }
 }
 
+/// The card a turn item still waits on, if it is one.
+fn input_request(item: &Value) -> Option<InputRequest> {
+    let pending = |key: &str| item[key] == "pending";
+    let kind = match item["type"].as_str()? {
+        "secret_request" if pending("secretStatus") => {
+            let label = string(&item["label"]);
+            let mut fields: Vec<SecretField> = values(&item["fields"])
+                .map(|field| SecretField {
+                    name: string(&field["name"]),
+                    label: string(&field["label"]),
+                    placeholder: string(&field["placeholder"]),
+                    secret: field["secret"] != false,
+                })
+                .collect();
+            if fields.is_empty() {
+                fields.push(SecretField {
+                    name: String::new(),
+                    label: label.clone(),
+                    placeholder: optional(&item["placeholder"])
+                        .unwrap_or_else(|| "Paste the secret".into()),
+                    secret: true,
+                });
+            }
+            RequestKind::Secret {
+                label,
+                reason: string(&item["reason"]),
+                url: optional(&item["url"]),
+                file: item["delivery"] == "file",
+                fields,
+            }
+        }
+        "link_request" if pending("linkStatus") => RequestKind::Link {
+            url: optional(&item["url"]),
+            reason: string(&item["reason"]),
+            access: optional(&item["requestedAccess"])
+                .unwrap_or_else(|| "approval-required".into()),
+        },
+        "handoff_request" if pending("handoffStatus") => RequestKind::Handoff {
+            label: string(&item["label"]),
+        },
+        "feedback_request" if pending("feedbackStatus") => {
+            let preview = &item["preview"];
+            RequestKind::Feedback {
+                report: [
+                    ("Kind", "kind"),
+                    ("About", "subject"),
+                    ("Expected", "expected"),
+                    ("Happened", "actual"),
+                    ("Did instead", "workaround"),
+                ]
+                .into_iter()
+                .filter_map(|(name, key)| Some((name.to_string(), optional(&preview[key])?)))
+                .collect(),
+                has_conversation: !item["conversationTrace"].is_null(),
+            }
+        }
+        _ => return None,
+    };
+    Some(InputRequest {
+        id: string(&item["id"]),
+        kind,
+    })
+}
+
 pub(crate) fn project(value: &Value) -> Project {
     Project {
         id: string(&value["id"]),
@@ -854,6 +918,7 @@ impl Detail {
                 .collect(),
             approvals,
             questions,
+            requests: self.input_requests(id),
             usage: self.context_usage(),
             checkpoints: checkpoints
                 .into_iter()
@@ -1180,6 +1245,25 @@ impl Detail {
             }
         }
         (approvals, questions)
+    }
+
+    fn input_requests(&self, thread: &str) -> Vec<InputRequest> {
+        let own = self
+            .rows
+            .iter()
+            // A fork shows the cards it inherited, but only their thread can answer them.
+            .filter(|row| row.visibility != "inherited")
+            .map(|row| &row.item);
+        let mut seen = std::collections::HashSet::new();
+        own.chain(self.auxiliary.values())
+            .filter(|item| {
+                item["threadId"]
+                    .as_str()
+                    .is_none_or(|owner| owner == thread)
+            })
+            .filter_map(input_request)
+            .filter(|request| seen.insert(request.id.clone()))
+            .collect()
     }
 
     fn context_usage(&self) -> Option<ContextUsage> {
