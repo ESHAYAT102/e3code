@@ -1,8 +1,9 @@
-//! Reports e3code to Herdr when it runs in one of its panes. The agents themselves live
+//! Reports e3code to Herdr: with OSC 7501 for terminals run by `herdr-core`, and through
+//! the `herdr` command when it runs in a pane of the older terminal manager. The agents themselves live
 //! in the T3 Code server, so Herdr cannot detect them. One pane holds one entry, which
 //! therefore sums up every thread: blocked beats working beats idle.
 use crate::app::App;
-use crate::text::one_line;
+use crate::text::{base64, one_line};
 use e3_core::{ThreadStatus, ThreadSummary};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Sender, channel};
@@ -50,7 +51,7 @@ pub fn summarize<'a>(
     Report { state, title }
 }
 
-fn report(app: &App) -> Report {
+pub fn report(app: &App) -> Report {
     let sidebar = &app.sidebar;
     let threads = [
         &sidebar.pinned,
@@ -64,6 +65,22 @@ fn report(app: &App) -> Report {
     }
     report
 }
+
+/// The Program Status Protocol (OSC 7501). Terminals that don't know it ignore it.
+pub fn status(report: &Report) -> String {
+    let state = match report.state {
+        "unknown" => return CLEAR.into(),
+        state => state,
+    };
+    let mut pairs = format!("state={state}:app={NAME}");
+    if !report.title.is_empty() {
+        // The protocol caps a message at 2048 bytes; titles are cut far shorter.
+        pairs.push_str(&format!(":msg={}", base64(&report.title)));
+    }
+    format!("\u{1b}]7501;{pairs}\u{1b}\\")
+}
+
+pub const CLEAR: &str = "\u{1b}]7501;state=clear\u{1b}\\";
 
 pub struct Herdr {
     reports: Sender<Report>,
@@ -140,6 +157,19 @@ impl Herdr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_is_a_program_status_sequence() {
+        let report = |state| Report {
+            state,
+            title: "hi".into(),
+        };
+        assert_eq!(
+            status(&report("blocked")),
+            "\u{1b}]7501;state=blocked:app=e3code:msg=aGk=\u{1b}\\"
+        );
+        assert_eq!(status(&report("unknown")), CLEAR);
+    }
 
     #[test]
     fn one_entry_sums_up_every_thread() {

@@ -131,6 +131,7 @@ fn run(client: e3_core::Client, mut herdr: Option<herdr::Herdr>) -> std::io::Res
     }));
     let (pasted, clips) = std::sync::mpsc::channel();
     let mut dirty = true;
+    let mut status = String::new();
     let mut last_draw = Instant::now();
     while !app.quit {
         while let Ok(message) = client.events.try_recv() {
@@ -144,6 +145,15 @@ fn run(client: e3_core::Client, mut herdr: Option<herdr::Herdr>) -> std::io::Res
         app.tick();
         if dirty && let Some(herdr) = &mut herdr {
             herdr.update(&app);
+        }
+        if dirty {
+            let next = herdr::status(&herdr::report(&app));
+            if next != status {
+                let mut out = std::io::stdout();
+                out.write_all(next.as_bytes())?;
+                out.flush()?;
+                status = next;
+            }
         }
         // Redraw periodically so relative times and expiring notices stay current.
         let interval = if app.animating() {
@@ -184,6 +194,8 @@ fn run(client: e3_core::Client, mut herdr: Option<herdr::Herdr>) -> std::io::Res
             let result = shell(&cwd);
             terminal = enter()?;
             terminal.clear()?;
+            // The shell may have replaced the status.
+            status.clear();
             if let Err(error) = result {
                 app.notify(format!("Shell failed: {error}"), true);
             }
@@ -191,6 +203,8 @@ fn run(client: e3_core::Client, mut herdr: Option<herdr::Herdr>) -> std::io::Res
         }
     }
     leave();
+    print!("{}", herdr::CLEAR);
+    std::io::stdout().flush()?;
     if let Some(herdr) = herdr {
         herdr.close();
     }

@@ -175,6 +175,10 @@ pub fn tokens(count: u64) -> String {
 
 /// OSC 52 puts text on the clipboard of whichever machine runs the terminal.
 pub fn osc52(text: &str) -> String {
+    format!("\u{1b}]52;c;{}\u{7}", base64(text))
+}
+
+pub fn base64(text: &str) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::new();
     for chunk in text.as_bytes().chunks(3) {
@@ -190,7 +194,7 @@ pub fn osc52(text: &str) -> String {
             }
         }
     }
-    format!("\u{1b}]52;c;{encoded}\u{7}")
+    encoded
 }
 
 #[cfg(test)]
