@@ -1548,17 +1548,26 @@ fn thread_switcher_shows_live_running_status() {
     app.run(Act::Switcher);
     let mut terminal = large();
     let show = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
-        screen(app, terminal).lines().any(|line| {
-            line.contains("Build Full Terminal Chat Client")
-                && line.contains("t1code")
-                && line.contains("● Working")
-        })
+        let text = screen(app, terminal);
+        let line = text
+            .lines()
+            .find(|line| {
+                line.contains("Build Full Terminal Chat Client")
+                    && line.contains("t1code")
+                    && !line.contains('/')
+            })
+            .unwrap()
+            .to_owned();
+        let title = line.find("Build Full").unwrap();
+        (line.contains('●'), line[..title].chars().count())
     };
-    assert!(!show(&mut app, &mut terminal));
+    let (running, column) = show(&mut app, &mut terminal);
+    assert!(!running);
     app.sidebar.active[0].status = ThreadStatus::Working;
-    assert!(show(&mut app, &mut terminal));
+    // The dot takes the check mark's column: the title does not move.
+    assert_eq!(show(&mut app, &mut terminal), (true, column));
     app.sidebar.active[0].status = ThreadStatus::Idle;
-    assert!(!show(&mut app, &mut terminal));
+    assert_eq!(show(&mut app, &mut terminal), (false, column));
 }
 
 #[test]

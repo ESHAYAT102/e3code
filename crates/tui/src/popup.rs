@@ -66,14 +66,21 @@ fn row(
     } else {
         theme.text
     };
-    let mark = if entry.checked { "✓ " } else { "  " };
+    // A thread's status sits in the same two columns as the check mark, so no title moves.
+    let mark = match (&status, entry.checked) {
+        (_, true) => Span::styled("✓ ", theme.accent()),
+        (Some(status), false) => {
+            let glyph: String = status.content.chars().take(1).collect();
+            Span::styled(format!("{glyph} "), status.style)
+        }
+        (None, false) => Span::raw("  "),
+    };
     let arrow = if entry.children.is_empty() {
         " "
     } else {
         "›"
     };
-    let status = status.filter(|span| span.width() + 5 < max);
-    let reserved = status.as_ref().map_or(0, |span| span.width() + 2);
+    let reserved = 0;
     let detail = truncate(&entry.detail, (max / 2).saturating_sub(reserved));
     let label = truncate(
         &entry.label,
@@ -81,15 +88,11 @@ fn row(
     );
     let gap = max.saturating_sub(width(&label) + width(&detail) + reserved + 4);
     let mut spans = vec![
-        Span::styled(mark, theme.accent()),
+        mark,
         Span::styled(label, theme.color(color)),
         Span::raw(" ".repeat(gap)),
         Span::styled(detail, theme.muted()),
     ];
-    if let Some(status) = status {
-        spans.push(Span::raw("  "));
-        spans.push(status);
-    }
     spans.push(Span::styled(format!(" {arrow}"), theme.muted()));
     let line = Line::from(spans);
     if active && !entry.disabled {
