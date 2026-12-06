@@ -337,6 +337,7 @@ pub struct ThreadView {
     pub has_earlier: bool,
     /// Model of the most recent run that started in this thread.
     pub last_run_model: Option<ModelSelection>,
+    pub usage_limit_resume: Option<UsageLimitResume>,
     pub items: Vec<Item>,
     pub subagents: Vec<Subagent>,
     pub queued: Vec<QueuedMessage>,
@@ -346,6 +347,13 @@ pub struct ThreadView {
     pub requests: Vec<InputRequest>,
     pub usage: Option<ContextUsage>,
     pub checkpoints: Vec<Checkpoint>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageLimitResume {
+    pub run_id: String,
+    pub resets_at: i64,
+    pub held_queue: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -684,6 +692,10 @@ pub enum ThreadAction {
     StopSession,
     Compact,
     ResumeQueue,
+    ResumeLimitedRun {
+        run_id: String,
+        held_queue: bool,
+    },
     CancelQueued {
         run_id: String,
     },

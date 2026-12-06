@@ -426,11 +426,22 @@ fn model_switch_shows_the_pending_and_recorded_handoff_in_the_transcript() {
 fn hovering_markdown_links_shows_the_destination_under_the_pointer() {
     let (mut app, _) = sample();
     let mut view = app.view.clone().unwrap();
+    view.items[0].kind = ItemKind::User {
+        segments: vec![Segment::Text("See (http://example.org/prompt).".into())],
+        attachments: vec![],
+    };
     view.items[1].kind = ItemKind::Assistant {
-        text: "Open [the binary](/home/esh/bin/e3code) or [the README](https://example.org/docs)."
+        text: "Open [the binary](/home/esh/bin/e3code) or [the README](https://example.org/docs). See https://example.org/more."
             .into(),
         streaming: false,
     };
+    view.items.push(Item {
+        id: "usage-error".into(),
+        kind: ItemKind::Error {
+            message: "Spend limit · https://example.org/usage".into(),
+        },
+        ..Default::default()
+    });
     app.event(Event::Thread(Box::new(view)));
     let mut terminal = large();
     let text = screen(&mut app, &mut terminal);
@@ -441,11 +452,18 @@ fn hovering_markdown_links_shows_the_destination_under_the_pointer() {
         hit.rect.contains(ratatui::layout::Position::new(x, y))
             && matches!(&hit.left, Some(Act::OpenLocalLink(path)) if path == "/home/esh/bin/e3code")
     }));
-    let (x, y) = find(&text, "the README");
-    assert!(!app.hits.iter().any(|hit| {
-        hit.rect.contains(ratatui::layout::Position::new(x, y))
-            && matches!(&hit.left, Some(Act::OpenLocalLink(_)))
-    }));
+    for (label, url) in [
+        ("the README", "https://example.org/docs"),
+        ("https://example.org/more", "https://example.org/more"),
+        ("https://example.org/usage", "https://example.org/usage"),
+        ("http://example.org/prompt", "http://example.org/prompt"),
+    ] {
+        let (x, y) = find(&text, label);
+        assert!(app.hits.iter().any(|hit| {
+            hit.rect.contains(ratatui::layout::Position::new(x, y))
+                && matches!(&hit.left, Some(Act::OpenWebLink(destination)) if destination == url)
+        }), "{label} must open {url}");
+    }
 
     for (label, destination) in [
         ("the binary", "/home/esh/bin/e3code"),
@@ -1507,4 +1525,69 @@ fn a_secret_request_gets_a_masked_input() {
         "{sent:?}"
     );
     let _ = RequestAnswer::DeclineSecret;
+}
+
+#[test]
+fn thread_switcher_preselects_the_open_chat() {
+    let (mut app, _) = sample();
+    app.sidebar
+        .active
+        .insert(0, thread("other", "Other chat", false));
+    app.run(Act::Switcher);
+    assert!(matches!(
+        app.overlays.last(),
+        Some(Overlay::Picker { cursor: 1, .. })
+    ));
+    app.key(KeyCode::Enter.into());
+    assert_eq!(app.selected.as_deref(), Some("a"));
+}
+
+#[test]
+fn thread_switcher_shows_live_running_status() {
+    let (mut app, _) = sample();
+    app.run(Act::Switcher);
+    let mut terminal = large();
+    let show = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+        screen(app, terminal).lines().any(|line| {
+            line.contains("Build Full Terminal Chat Client")
+                && line.contains("t1code")
+                && line.contains("● Working")
+        })
+    };
+    assert!(!show(&mut app, &mut terminal));
+    app.sidebar.active[0].status = ThreadStatus::Working;
+    assert!(show(&mut app, &mut terminal));
+    app.sidebar.active[0].status = ThreadStatus::Idle;
+    assert!(!show(&mut app, &mut terminal));
+}
+
+#[test]
+fn play_resumes_a_usage_limited_thread_only_after_reset_with_an_empty_composer() {
+    let (mut app, commands) = sample();
+    let mut terminal = large();
+    app.sidebar.active[0].status = ThreadStatus::Failed;
+    let mut view = app.view.clone().unwrap();
+    let now = crate::app::now_ms();
+    view.usage_limit_resume = Some(UsageLimitResume {
+        run_id: "limited".into(),
+        resets_at: now + 60_000,
+        held_queue: true,
+    });
+    app.event(Event::Thread(Box::new(view.clone())));
+    assert!(!screen(&mut app, &mut terminal).contains("▶"));
+    view.usage_limit_resume.as_mut().unwrap().resets_at = now - 1;
+    app.event(Event::Thread(Box::new(view)));
+    app.paste("continue");
+    assert!(!screen(&mut app, &mut terminal).contains("▶"));
+    app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    let text = screen(&mut app, &mut terminal);
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        find(&text, "▶"),
+    );
+    assert!(commands.try_iter().any(|command| matches!(command,
+        Command::Thread { thread_id, action: ThreadAction::ResumeLimitedRun { run_id, held_queue: true } }
+        if thread_id == "a" && run_id == "limited"
+    )));
 }

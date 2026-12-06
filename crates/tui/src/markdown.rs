@@ -1,14 +1,19 @@
 //! Markdown to wrapped terminal lines. Code keeps its own colour and no background.
 use crate::text::{sanitize, truncate, width, wrap_tagged};
 use crate::theme::Theme;
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd, TextMergeStream,
+};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+
+type StyledText = (String, Style, Option<usize>);
+type Cell = Vec<StyledText>;
 
 #[derive(Default)]
 struct Out {
     lines: Vec<Line<'static>>,
-    spans: Vec<(String, Style, Option<usize>)>,
+    spans: Cell,
     links: Vec<Link>,
     destinations: Vec<String>,
     active_link: Option<usize>,
@@ -22,7 +27,31 @@ impl Out {
         self.spans.push((text, style, self.active_link));
     }
 
+    fn push_prose(&mut self, text: &str, style: Style, theme: &Theme) {
+        if self.active_link.is_some() || !text.contains("://") {
+            self.push(text.into(), style);
+            return;
+        }
+        let mut finder = linkify::LinkFinder::new();
+        finder.kinds(&[linkify::LinkKind::Url]);
+        for span in finder.spans(text) {
+            let value = span.as_str();
+            if span.kind().is_some() && web_url(value).is_some() {
+                let index = self.destinations.len();
+                self.destinations.push(value.into());
+                let style = style.patch(theme.color(theme.blue).add_modifier(Modifier::UNDERLINED));
+                self.spans.push((value.into(), style, Some(index)));
+            } else {
+                self.push(value.into(), style);
+            }
+        }
+    }
+
     fn flush(&mut self, max: usize, theme: &Theme) {
+        self.flush_with_indent(max, theme, "");
+    }
+
+    fn flush_with_indent(&mut self, max: usize, theme: &Theme, indent: &str) {
         if self.spans.is_empty() && self.marker.is_empty() {
             return;
         }
@@ -30,14 +59,14 @@ impl Out {
         let depth = "  ".repeat(self.lists.len().saturating_sub(1));
         let marker = std::mem::take(&mut self.marker);
         let hang = if self.lists.is_empty() {
-            String::new()
+            indent.to_owned()
         } else {
             " ".repeat(depth.len() + width(&marker).max(2))
         };
         let mut spans = std::mem::take(&mut self.spans);
         if !marker.is_empty() {
             spans.insert(0, (format!("{depth}{marker}"), theme.accent(), None));
-        } else if !hang.is_empty() {
+        } else if !self.lists.is_empty() {
             spans.insert(0, (hang.clone(), Style::new(), None));
         }
         for line in wrap_tagged(
@@ -47,33 +76,188 @@ impl Out {
             max.saturating_sub(width(&bar)),
             &hang,
         ) {
-            let mut column = width(&bar);
-            let mut rendered = Vec::new();
-            if !bar.is_empty() {
-                rendered.push(Span::styled(bar.clone(), theme.faint()));
-            }
-            for (text, style, link) in line {
-                let cells = width(&text);
-                if let Some(link) = link
-                    && cells > 0
-                {
-                    self.links.push(Link {
-                        line: self.lines.len(),
-                        column,
-                        width: cells,
-                        destination: self.destinations[link].clone(),
-                    });
-                }
-                column += cells;
-                rendered.push(Span::styled(text, style));
-            }
-            self.lines.push(Line::from(rendered));
+            let prefix = (!bar.is_empty()).then(|| (bar.clone(), theme.faint(), None));
+            self.push_line(prefix.into_iter().chain(line));
         }
+    }
+
+    fn push_line(&mut self, spans: impl IntoIterator<Item = StyledText>) {
+        let mut column = 0;
+        let mut rendered = Vec::new();
+        for (text, style, link) in spans {
+            let cells = width(&text);
+            if let Some(link) = link
+                && cells > 0
+            {
+                self.links.push(Link {
+                    line: self.lines.len(),
+                    column,
+                    width: cells,
+                    destination: self.destinations[link].clone(),
+                });
+            }
+            column += cells;
+            rendered.push(Span::styled(text, style));
+        }
+        self.lines.push(Line::from(rendered));
     }
 
     fn gap(&mut self) {
         if self.lines.last().is_some_and(|l| l.width() > 0) {
             self.lines.push(Line::default());
+        }
+    }
+}
+
+struct Table {
+    alignments: Vec<Alignment>,
+    rows: Vec<Vec<Cell>>,
+    row: Vec<Cell>,
+    prefix: String,
+}
+
+impl Table {
+    fn draw(self, out: &mut Out, max: usize, theme: &Theme) {
+        let columns = self.alignments.len();
+        if columns == 0 || self.rows.is_empty() {
+            return;
+        }
+        let available = max.saturating_sub(width(&self.prefix));
+        let borders = 3 * columns + 1;
+        // The text wrapper needs at least four columns. On narrow screens,
+        // stack each record under its field names to keep all cells readable.
+        if available < borders + 4 * columns {
+            self.draw_stacked(out, available, theme);
+            return;
+        }
+
+        let natural: Vec<_> = (0..columns)
+            .map(|column| {
+                self.rows
+                    .iter()
+                    .filter_map(|row| row.get(column))
+                    .map(|cell| cell.iter().map(|(text, _, _)| width(text)).sum::<usize>())
+                    .max()
+                    .unwrap_or_default()
+            })
+            .collect();
+        let mut widths = vec![4; columns];
+        let mut extra = available - borders - 4 * columns;
+        while extra > 0 {
+            let mut grew = false;
+            for (size, wanted) in widths.iter_mut().zip(&natural) {
+                if *size < *wanted {
+                    *size += 1;
+                    extra -= 1;
+                    grew = true;
+                    if extra == 0 {
+                        break;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        let border = theme.faint();
+        let rule = |out: &mut Out, left: &str, joint: &str, right: &str| {
+            let middle = widths
+                .iter()
+                .map(|size| "─".repeat(size + 2))
+                .collect::<Vec<_>>()
+                .join(joint);
+            out.push_line([
+                (self.prefix.clone(), border, None),
+                (format!("{left}{middle}{right}"), border, None),
+            ]);
+        };
+        rule(out, "┌", "┬", "┐");
+        for (index, row) in self.rows.iter().enumerate() {
+            if index > 0 {
+                rule(out, "├", "┼", "┤");
+            }
+            let mut cells: Vec<_> = widths
+                .iter()
+                .enumerate()
+                .map(|(column, &size)| {
+                    wrap_tagged(
+                        row.get(column)
+                            .into_iter()
+                            .flatten()
+                            .map(|(text, style, link)| {
+                                let style = if index == 0 {
+                                    style.add_modifier(Modifier::BOLD)
+                                } else {
+                                    *style
+                                };
+                                (text.as_str(), style, *link)
+                            }),
+                        size,
+                        "",
+                    )
+                    .into_iter()
+                })
+                .collect();
+            let height = cells.iter().map(ExactSizeIterator::len).max().unwrap_or(0);
+            for _ in 0..height {
+                let mut line = vec![
+                    (self.prefix.clone(), border, None),
+                    ("│".into(), border, None),
+                ];
+                for ((cell, &size), alignment) in
+                    cells.iter_mut().zip(&widths).zip(&self.alignments)
+                {
+                    let text = cell.next().unwrap_or_default();
+                    let used: usize = text.iter().map(|(text, _, _)| width(text)).sum();
+                    let space = size.saturating_sub(used);
+                    let left = match alignment {
+                        Alignment::Right => space,
+                        Alignment::Center => space / 2,
+                        _ => 0,
+                    };
+                    line.push((" ".repeat(left + 1), border, None));
+                    line.extend(text);
+                    line.push((format!("{}│", " ".repeat(space - left + 1)), border, None));
+                }
+                out.push_line(line);
+            }
+        }
+        rule(out, "└", "┴", "┘");
+    }
+
+    fn draw_stacked(self, out: &mut Out, max: usize, theme: &Theme) {
+        let mut rows = self.rows.into_iter();
+        let Some(headers) = rows.next() else { return };
+        let draw = |out: &mut Out, cell: &Cell| {
+            for line in wrap_tagged(
+                cell.iter()
+                    .map(|(text, style, link)| (text.as_str(), *style, *link)),
+                max,
+                "",
+            ) {
+                out.push_line(
+                    std::iter::once((self.prefix.clone(), theme.faint(), None)).chain(line),
+                );
+            }
+        };
+        if rows.len() == 0 {
+            for header in &headers {
+                draw(out, header);
+            }
+        }
+        for (index, row) in rows.enumerate() {
+            if index > 0 {
+                out.gap();
+            }
+            for (header, cell) in headers.iter().zip(row) {
+                let mut field = header.clone();
+                if !field.is_empty() {
+                    field.push((": ".into(), theme.faint(), None));
+                }
+                field.extend(cell);
+                draw(out, &field);
+            }
         }
     }
 }
@@ -116,6 +300,30 @@ pub struct Link {
     pub destination: String,
 }
 
+pub fn web_url(destination: &str) -> Option<url::Url> {
+    let url = url::Url::parse(destination).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.has_host()).then_some(url)
+}
+
+/// Adds web links to plain chat text while preserving its inline styles.
+pub fn render_prose(
+    spans: &[(String, Style, bool)],
+    max: usize,
+    indent: &str,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Vec<Link>) {
+    let mut out = Out::default();
+    for (text, style, prose) in spans {
+        if *prose {
+            out.push_prose(text, *style, theme);
+        } else {
+            out.push(text.clone(), *style);
+        }
+    }
+    out.flush_with_indent(max, theme, indent);
+    (out.lines, out.links)
+}
+
 pub struct Rendered {
     pub lines: Vec<Line<'static>>,
     pub code: Vec<Code>,
@@ -129,9 +337,10 @@ pub fn render(source: &str, max: usize, theme: &Theme) -> Rendered {
     let mut out = Out::default();
     let mut style = vec![theme.text()];
     let mut code: Option<String> = None;
+    let mut table: Option<Table> = None;
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for event in Parser::new_ext(&source, options) {
+    for event in TextMergeStream::new(Parser::new_ext(&source, options)) {
         let current = *style.last().expect("base style");
         match event {
             Event::Start(tag) => match tag {
@@ -177,7 +386,20 @@ pub fn render(source: &str, max: usize, theme: &Theme) -> Rendered {
                         .push(Line::styled(format!("╭─ {language}"), theme.faint()));
                     code = Some(String::new());
                 }
-                Tag::Table(_) | Tag::TableHead | Tag::TableRow => out.flush(max, theme),
+                Tag::Table(alignments) => {
+                    out.flush(max, theme);
+                    out.gap();
+                    table = Some(Table {
+                        alignments,
+                        rows: Vec::new(),
+                        row: Vec::new(),
+                        prefix: format!(
+                            "{}{}",
+                            "▎ ".repeat(out.quote),
+                            "  ".repeat(out.lists.len())
+                        ),
+                    });
+                }
                 _ => {}
             },
             Event::End(tag) => match tag {
@@ -209,7 +431,18 @@ pub fn render(source: &str, max: usize, theme: &Theme) -> Rendered {
                         out.gap();
                     }
                 }
-                TagEnd::Item | TagEnd::TableHead | TagEnd::TableRow => out.flush(max, theme),
+                TagEnd::Item => out.flush(max, theme),
+                TagEnd::TableHead | TagEnd::TableRow => {
+                    if let Some(table) = &mut table {
+                        table.rows.push(std::mem::take(&mut table.row));
+                    }
+                }
+                TagEnd::Table => {
+                    if let Some(table) = table.take() {
+                        table.draw(&mut out, max, theme);
+                        out.gap();
+                    }
+                }
                 TagEnd::CodeBlock => {
                     let text = code.take().unwrap_or_default();
                     if let Some((line, language)) = open.take() {
@@ -253,12 +486,16 @@ pub fn render(source: &str, max: usize, theme: &Theme) -> Rendered {
                     out.lines.push(Line::styled("╰─", theme.faint()));
                     out.gap();
                 }
-                TagEnd::TableCell => out.push(" │ ".into(), theme.faint()),
+                TagEnd::TableCell => {
+                    if let Some(table) = &mut table {
+                        table.row.push(std::mem::take(&mut out.spans));
+                    }
+                }
                 _ => {}
             },
             Event::Text(text) => match code.as_mut() {
                 Some(buffer) => buffer.push_str(&text),
-                None => out.push(text.to_string(), current),
+                None => out.push_prose(&text, current, theme),
             },
             Event::Code(text) => {
                 let style = if out.active_link.is_some() {
@@ -296,6 +533,43 @@ pub fn render(source: &str, max: usize, theme: &Theme) -> Rendered {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tables_wrap_cells_and_keep_link_coordinates() {
+        let theme = crate::theme::load_all(std::path::Path::new("/nonexistent")).remove(0);
+        let source = "| Provider | Cost | Notes |\n| --- | ---: | --- |\n| ZendSMS | ৳9 | Long text that wraps before [Pricing](https://example.org). |";
+        let output = render(source, 36, &theme);
+        let rows: Vec<_> = output.lines.iter().map(Line::to_string).collect();
+        assert!(rows[0].starts_with('┌') && rows.last().unwrap().starts_with('└'));
+        let boundaries = |line: &str| {
+            line.char_indices()
+                .filter(|(_, ch)| *ch == '│')
+                .map(|(byte, _)| width(&line[..byte]))
+                .collect::<Vec<_>>()
+        };
+        let header = boundaries(&rows[1]);
+        assert_eq!(header.len(), 4);
+        assert!(
+            rows.iter()
+                .filter(|line| line.starts_with('│'))
+                .all(|line| boundaries(line) == header)
+        );
+        assert!(rows.iter().all(|line| width(line) <= 36));
+        assert!(rows.iter().any(|line| line.contains("│   ৳9 │")));
+        let link = &output.links[0];
+        assert_eq!(link.destination, "https://example.org");
+        assert!(link.column > header[2] && link.column + link.width < header[3]);
+        assert!(rows[link.line].contains("Pricing"));
+        let narrow = render(source, 18, &theme);
+        assert!(
+            narrow
+                .lines
+                .iter()
+                .any(|line| line.to_string().contains("Provider: ZendSMS"))
+        );
+        assert!(narrow.lines.iter().all(|line| line.width() <= 18));
+        assert_eq!(narrow.links[0].destination, "https://example.org");
+    }
 
     #[test]
     fn wrapped_link_tracks_display_cells_and_keeps_its_destination() {

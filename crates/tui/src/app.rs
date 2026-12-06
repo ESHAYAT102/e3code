@@ -87,6 +87,7 @@ pub enum Act {
     StashRestore(String),
     StashDelete(String),
     Send(SendMode),
+    ResumeLimited,
     Thread(String, ThreadAction),
     ThreadMenu(String),
     ConfirmDelete(String),
@@ -96,6 +97,7 @@ pub enum Act {
     ToggleTerminal,
     ToggleFiles,
     OpenLocalLink(String),
+    OpenWebLink(String),
     NewTerminal,
     ChooseTerminal(String),
     CloseTerminal(String),
@@ -1385,6 +1387,23 @@ impl App {
             || !self.sent_attachments().is_empty()
             || !self.citations.is_empty()
             || !self.responses.is_empty()
+    }
+
+    pub fn resumable_limit(&self) -> Option<(&str, &UsageLimitResume)> {
+        let view = self.view()?;
+        if self.has_draft()
+            || self.uploading()
+            || view.loading
+            || view.summary.archived
+            || !self.connected
+            || self.current()?.status != ThreadStatus::Failed
+            || !view.approvals.is_empty()
+            || !view.questions.is_empty()
+        {
+            return None;
+        }
+        let resume = view.usage_limit_resume.as_ref()?;
+        (resume.resets_at <= now_ms()).then_some((view.thread_id.as_str(), resume))
     }
 
     fn clear_draft(&mut self) {

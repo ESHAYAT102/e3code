@@ -343,6 +343,24 @@ pub(crate) async fn thread_action(
             .await;
         }
         ResumeQueue => ("queue.resume", empty),
+        ResumeLimitedRun { run_id, held_queue } => {
+            dispatch(
+                rpc,
+                id,
+                "message.dispatch",
+                json!({
+                    "manualContinuationOfRunId": run_id,
+                    "messageId": uuid(), "text": "", "attachments": [],
+                    "createdBy": "user", "creationSource": "web",
+                    "dispatchMode": {"type": "start_immediately"}
+                }),
+            )
+            .await?;
+            if held_queue {
+                dispatch(rpc, id, "queue.resume", json!({})).await?;
+            }
+            return Ok(());
+        }
         CancelQueued { run_id } => ("queued-run.cancel", json!({"runId":run_id})),
         PromoteQueued { run_id } => {
             if let Some(active) = active_run {

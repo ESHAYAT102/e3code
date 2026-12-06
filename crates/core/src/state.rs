@@ -862,6 +862,38 @@ impl Detail {
         agents
     }
 
+    fn usage_limit_resume(&self) -> Option<UsageLimitResume> {
+        let run = self
+            .runs
+            .values()
+            .filter(|run| !run["startedAt"].is_null() && run["status"] != "rolled_back")
+            .max_by_key(|run| run["ordinal"].as_u64())?;
+        if run["status"] != "failed" {
+            return None;
+        }
+        let root = self
+            .attempts
+            .get(strval(&run["activeAttemptId"]))
+            .and_then(|attempt| attempt["rootNodeId"].as_str())
+            .or_else(|| run["rootNodeId"].as_str());
+        let failure = &self.rows.iter().rev().map(|row| &row.item).find(|item| {
+            item["type"] == "error"
+                && item["runId"] == run["id"]
+                && root.is_none_or(|root| item["nodeId"] == root)
+        })?["failure"];
+        if failure["class"] != "usage_limit" {
+            return None;
+        }
+        Some(UsageLimitResume {
+            run_id: run["id"].as_str()?.to_owned(),
+            resets_at: time(&failure["resetAt"])?,
+            held_queue: self
+                .runs
+                .values()
+                .any(|run| run["status"] == "queued" && run["queueHeld"] == true),
+        })
+    }
+
     pub fn view(&self, id: &str, shell: Option<&Value>, error: Option<String>) -> ThreadView {
         let mut summary = summary(shell.unwrap_or(&self.thread), now());
         summary.id = id.to_owned();
@@ -907,6 +939,7 @@ impl Detail {
                 .max_by_key(|run| run["ordinal"].as_u64())
                 .map(|run| model(&run["modelSelection"]))
                 .filter(|selection| !selection.model.is_empty()),
+            usage_limit_resume: self.usage_limit_resume(),
             items: self.items(),
             subagents: self.running_subagents(shell),
             queued: queued
@@ -1510,6 +1543,36 @@ fn render(item: &Value) -> Option<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_limit_resume_targets_the_latest_failed_root_run() {
+        let mut detail = Detail::default();
+        detail.apply(json!({"kind":"snapshot","snapshotSequence":1,"projection":{
+            "thread":{"id":"thread"},
+            "runs":[
+                {"id":"failed","ordinal":1,"startedAt":1,"status":"failed","rootNodeId":"root"},
+                {"id":"queued","ordinal":2,"status":"queued","queueHeld":true}
+            ],
+            "visibleTurnItems":[
+                {"visibility":"local","item":{"id":"failure","type":"error","nodeId":"root","runId":"failed","failure":{"class":"usage_limit","resetAt":200}}},
+                {"visibility":"local","item":{"id":"unrelated","type":"error","nodeId":"child","runId":"failed","failure":{"class":"other"}}}
+            ]
+        }}));
+        let resume = detail
+            .view("thread", None, None)
+            .usage_limit_resume
+            .unwrap();
+        assert_eq!(
+            (resume.run_id.as_str(), resume.resets_at, resume.held_queue),
+            ("failed", 200, true)
+        );
+        detail.apply(
+            json!({"sequence":2,"event":{"type":"run.updated","payload":{
+                "id":"queued","ordinal":2,"status":"completed","startedAt":201
+            }}}),
+        );
+        assert!(detail.usage_limit_resume().is_none());
+    }
 
     #[test]
     fn projects_handoff_items_without_exposing_the_context_summary() {

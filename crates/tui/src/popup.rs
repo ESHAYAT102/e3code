@@ -51,7 +51,13 @@ pub fn panel(frame: &mut Frame, app: &App, rect: Rect, title: &str) -> Rect {
 }
 
 /// A list row: label on the left, detail on the right.
-fn row(app: &App, entry: &MenuItem, active: bool, max: usize) -> Line<'static> {
+fn row(
+    app: &App,
+    entry: &MenuItem,
+    active: bool,
+    max: usize,
+    status: Option<Span<'static>>,
+) -> Line<'static> {
     let theme = &app.theme;
     let color = if entry.disabled {
         theme.faint
@@ -66,16 +72,26 @@ fn row(app: &App, entry: &MenuItem, active: bool, max: usize) -> Line<'static> {
     } else {
         "›"
     };
-    let detail = truncate(&entry.detail, max / 2);
-    let label = truncate(&entry.label, max.saturating_sub(width(&detail) + 5));
-    let gap = max.saturating_sub(width(&label) + width(&detail) + 4);
-    let line = Line::from(vec![
+    let status = status.filter(|span| span.width() + 5 < max);
+    let reserved = status.as_ref().map_or(0, |span| span.width() + 2);
+    let detail = truncate(&entry.detail, (max / 2).saturating_sub(reserved));
+    let label = truncate(
+        &entry.label,
+        max.saturating_sub(width(&detail) + reserved + 5),
+    );
+    let gap = max.saturating_sub(width(&label) + width(&detail) + reserved + 4);
+    let mut spans = vec![
         Span::styled(mark, theme.accent()),
         Span::styled(label, theme.color(color)),
         Span::raw(" ".repeat(gap)),
         Span::styled(detail, theme.muted()),
-        Span::styled(format!(" {arrow}"), theme.muted()),
-    ]);
+    ];
+    if let Some(status) = status {
+        spans.push(Span::raw("  "));
+        spans.push(status);
+    }
+    spans.push(Span::styled(format!(" {arrow}"), theme.muted()));
+    let line = Line::from(spans);
     if active && !entry.disabled {
         line.style(
             Style::new()
@@ -96,7 +112,7 @@ fn list(app: &App, items: &[MenuItem], cursor: usize, max: usize) -> Vec<Line<'s
                 app.theme.color(app.theme.border),
             ));
         }
-        lines.push(row(app, entry, index == cursor, max));
+        lines.push(row(app, entry, index == cursor, max, None));
     }
     lines
 }
@@ -204,7 +220,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     ),
                 ];
                 for (index, entry) in matches.iter().enumerate().skip(first).take(height) {
-                    lines.push(row(app, entry, index == *cursor, inner.width.into()));
+                    let status = match &entry.act {
+                        Some(crate::app::Act::Select(id)) => app
+                            .summary(id)
+                            .and_then(|thread| crate::view::status_mark(&app.theme, thread)),
+                        _ => None,
+                    };
+                    lines.push(row(
+                        app,
+                        entry,
+                        index == *cursor,
+                        inner.width.into(),
+                        status,
+                    ));
                 }
                 if matches.is_empty() {
                     lines.push(Line::styled("  No matches", app.theme.muted()));

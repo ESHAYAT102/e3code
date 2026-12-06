@@ -243,6 +243,13 @@ impl App {
         match act {
             Act::ToggleFiles => self.toggle_files(),
             Act::OpenLocalLink(destination) => self.open_local_link(&destination),
+            Act::OpenWebLink(destination) => {
+                if let Some(url) = crate::markdown::web_url(&destination)
+                    && let Err(error) = open::that_detached(url.as_str())
+                {
+                    self.notify(format!("Could not open the browser: {error}"), true);
+                }
+            }
             Act::Nothing => {}
             Act::Quit => self.quit = true,
             Act::ToggleTerminal => self.toggle_terminal(),
@@ -302,15 +309,30 @@ impl App {
             Act::Search => self.open_search(),
             Act::Palette => self.palette(),
             Act::Switcher => {
-                let items = self
-                    .threads()
-                    .map(|t| {
-                        let project = self.project(&t.project_id).map_or("", |p| &p.title);
-                        item(one_line(&t.title, 60), Act::Select(t.id.clone()))
-                            .detail(sanitize(project))
+                let current = self.current();
+                let item_for = |t: &ThreadSummary| {
+                    let project = self.project(&t.project_id).map_or("", |p| &p.title);
+                    item(one_line(&t.title, 60), Act::Select(t.id.clone()))
+                        .detail(sanitize(project))
+                };
+                let mut items: Vec<_> = self.threads().map(item_for).collect();
+                let cursor =
+                    current.map_or(0, |thread| {
+                        items.iter().position(|entry| {
+                        matches!(&entry.act, Some(Act::Select(id)) if *id == thread.id)
+                    }).unwrap_or_else(|| {
+                        // An open archived thread may be absent from the sidebar.
+                        items.push(item_for(thread));
+                        items.len() - 1
                     })
-                    .collect();
+                    });
                 self.pick("Threads", items);
+                if let Some(Overlay::Picker {
+                    cursor: selected, ..
+                }) = self.overlays.last_mut()
+                {
+                    *selected = cursor;
+                }
             }
             Act::Archived => self.query(Request::Archived, Query::ArchivedThreads),
             Act::Diff => {
@@ -516,6 +538,17 @@ impl App {
             }
             Act::StashDelete(id) => self.send(Command::StashRemove(id)),
             Act::Send(mode) => self.submit(mode),
+            Act::ResumeLimited => {
+                if let Some((thread, resume)) = self.resumable_limit() {
+                    self.thread_action(
+                        thread.to_owned(),
+                        ThreadAction::ResumeLimitedRun {
+                            run_id: resume.run_id.clone(),
+                            held_queue: resume.held_queue,
+                        },
+                    );
+                }
+            }
             Act::Thread(id, action) => self.thread_action(id, action),
             Act::ThreadMenu(id) => {
                 let items = self.thread_menu(&id);

@@ -404,7 +404,7 @@ fn sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn status_mark(theme: &Theme, t: &ThreadSummary) -> Option<Span<'static>> {
+pub(crate) fn status_mark(theme: &Theme, t: &ThreadSummary) -> Option<Span<'static>> {
     let (text, color) = match t.status {
         ThreadStatus::Working => ("● Working", theme.blue),
         ThreadStatus::Queued => ("◌ Queued", theme.muted),
@@ -1101,6 +1101,7 @@ fn item_lines(
         } => {
             let inner_max = max.saturating_sub(8);
             let mut lines = Vec::new();
+            let mut prompt_links = Vec::new();
             let mut text = String::new();
             for segment in segments {
                 match segment {
@@ -1141,7 +1142,7 @@ fn item_lines(
                 let mut end = 0;
                 for (range, style) in marked {
                     if range.start >= end {
-                        pieces.push((text[end..range.start].to_string(), theme.text()));
+                        pieces.push((text[end..range.start].to_string(), theme.text(), true));
                         end = range.end;
                         // The colour marks code, so a sent message drops its backticks.
                         let shown = &text[range];
@@ -1149,11 +1150,16 @@ fn item_lines(
                             .strip_prefix('`')
                             .and_then(|s| s.strip_suffix('`'))
                             .unwrap_or(shown);
-                        pieces.push((shown.to_string(), style));
+                        pieces.push((shown.to_string(), style, false));
                     }
                 }
-                pieces.push((text[end..].to_string(), theme.text()));
-                lines.extend(wrap(&pieces, inner_max, ""));
+                pieces.push((text[end..].to_string(), theme.text(), true));
+                let (body, web_links) = markdown::render_prose(&pieces, inner_max, "", theme);
+                prompt_links.extend(web_links.into_iter().map(|mut link| {
+                    link.line += lines.len() + 1;
+                    link
+                }));
+                lines.extend(body);
             }
             for name in attachments {
                 let name = one_line(name, inner_max.saturating_sub(2));
@@ -1162,6 +1168,10 @@ fn item_lines(
             // A right-aligned filled bubble, like the app.
             let inner = lines.iter().map(Line::width).max().unwrap_or(0);
             let pad = " ".repeat(max.saturating_sub(inner + 4));
+            links.extend(prompt_links.into_iter().map(|mut link| {
+                link.column += pad.len() + 2;
+                link
+            }));
             let fill = Style::new().bg(theme.bubble);
             let blank = Line::from(vec![
                 Span::raw(pad.clone()),
@@ -1243,11 +1253,21 @@ fn item_lines(
             }));
             plan_lines(body.lines, theme)
         }
-        ItemKind::Error { message } => {
-            let text = format!("✕ {}", sanitize(message));
-            wrap(&[(text, theme.color(theme.red))], max, "  ")
+        ItemKind::Error { message } | ItemKind::Notice { message } => {
+            let (text, style, indent) = if matches!(item.kind, ItemKind::Error { .. }) {
+                (
+                    format!("✕ {}", sanitize(message)),
+                    theme.color(theme.red),
+                    "  ",
+                )
+            } else {
+                (sanitize(message), theme.muted(), "")
+            };
+            let (lines, web_links) =
+                markdown::render_prose(&[(text, style, true)], max, indent, theme);
+            links.extend(web_links);
+            lines
         }
-        ItemKind::Notice { message } => wrap(&[(sanitize(message), theme.muted())], max, ""),
         ItemKind::ContextHandoff { from, to } => {
             handoff_lines(app, "Context handoff", from, to, max)
         }
@@ -1611,35 +1631,33 @@ fn transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     app.rendered.area = area;
     app.rendered.top = top;
     meta_hits(frame, app, area, top, buttons);
+    for link in &links {
+        let Some(row) = link.line.checked_sub(top).filter(|row| *row < height) else {
+            continue;
+        };
+        let action = if markdown::web_url(&link.destination).is_some() {
+            Act::OpenWebLink(link.destination.clone())
+        } else if app.current_environment().is_empty()
+            && crate::file_pane::is_local_link(&link.destination)
+        {
+            Act::OpenLocalLink(link.destination.clone())
+        } else {
+            continue;
+        };
+        let rect = Rect::new(
+            area.x + link.column as u16,
+            area.y + row as u16,
+            link.width as u16,
+            1,
+        )
+        .intersection(area);
+        hit(app, rect, Some(action), None);
+    }
     if app.scroll > 0 {
         let label = " ↓ Latest ";
         let x = area.x + area.width.saturating_sub(width(label) as u16) / 2;
         let spans = vec![Span::styled(label, theme.text().bg(theme.popup))];
         button(frame, app, x, area.bottom() - 1, spans, Act::ScrollBottom);
-    }
-    if app.current_environment().is_empty() {
-        for link in &links {
-            if let Some(y) = link
-                .line
-                .checked_sub(top)
-                .filter(|y| *y < usize::from(area.height))
-                && crate::file_pane::is_local_link(&link.destination)
-            {
-                let rect = Rect::new(
-                    area.x + link.column as u16,
-                    area.y + y as u16,
-                    link.width as u16,
-                    1,
-                )
-                .intersection(area);
-                hit(
-                    app,
-                    rect,
-                    Some(Act::OpenLocalLink(link.destination.clone())),
-                    None,
-                );
-            }
-        }
     }
     link_tooltip(frame, app, area, top, &links);
 }
@@ -1873,7 +1891,9 @@ fn composer(frame: &mut Frame, app: &mut App, area: Rect, chips: bool) {
         .clone()
         .filter(|_| app.busy() && app.editor.is_empty())
         .map(|id| (" ■ ", Act::Thread(id, ThreadAction::Interrupt)));
-    let (glyph, act) = stop.unwrap_or((" ↑ ", Act::Send(SendMode::Auto)));
+    let (glyph, act) = stop
+        .or_else(|| app.resumable_limit().map(|_| (" ▶ ", Act::ResumeLimited)))
+        .unwrap_or((" ↑ ", Act::Send(SendMode::Auto)));
     right.push((
         vec![Span::styled(
             glyph,
