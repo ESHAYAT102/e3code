@@ -683,7 +683,14 @@ impl Detail {
             || item["type"] == "subagent" && (partial || self.auxiliary.contains_key(&id))
             || matches!(
                 strval(&item["type"]),
-                "approval_request" | "user_input_request" | "compaction" | "run_interrupt_request"
+                "approval_request"
+                    | "user_input_request"
+                    | "compaction"
+                    | "run_interrupt_request"
+                    | "secret_request"
+                    | "link_request"
+                    | "handoff_request"
+                    | "feedback_request"
             )
         {
             upsert(&mut self.auxiliary, item.clone());
@@ -1325,8 +1332,9 @@ impl Detail {
                     .as_str()
                     .is_none_or(|owner| owner == thread)
             })
+            // A visible row takes precedence even after it is no longer pending.
+            .filter(|item| seen.insert(strval(&item["id"])))
             .filter_map(input_request)
-            .filter(|request| seen.insert(request.id.clone()))
             .collect()
     }
 
@@ -1543,6 +1551,34 @@ fn render(item: &Value) -> Option<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_secret_cards_cannot_reappear_from_older_projected_items() {
+        let pending = json!({
+            "id":"secret", "threadId":"thread", "runId":"old-run", "ordinal":5,
+            "type":"secret_request", "status":"pending", "secretStatus":"pending", "delivery":"file"
+        });
+        let mut saved = pending.clone();
+        saved["status"] = json!("completed");
+        saved["secretStatus"] = json!("saved");
+        let snapshot = |visible: Vec<Value>| {
+            json!({
+                "kind":"snapshot", "snapshotSequence":1, "hasMoreHistory":true, "latestLocalTurnOrdinal":10,
+                "projection":{"thread":{"id":"thread"}, "turnItems":[pending], "visibleTurnItems":visible}
+            })
+        };
+        let mut detail = Detail::default();
+        detail.apply(snapshot(vec![
+            json!({"visibility":"local","sourceThreadId":"thread","item":saved}),
+        ]));
+        assert!(detail.input_requests("thread").is_empty());
+
+        detail.apply(snapshot(vec![]));
+        assert_eq!(detail.input_requests("thread").len(), 1);
+        detail.apply(json!({"sequence":2,"event":{"type":"turn-item.updated","payload":saved}}));
+        assert!(detail.rows.is_empty());
+        assert!(detail.input_requests("thread").is_empty());
+    }
 
     #[test]
     fn usage_limit_resume_targets_the_latest_failed_root_run() {
