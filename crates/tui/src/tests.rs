@@ -1190,6 +1190,19 @@ fn limits_are_refreshed_while_shown_and_read_as_left() {
     // The server's answer arrives on its own and replaces what is drawn.
     app.event(Event::UsageLimits(vec![window(76.0)]));
     assert!(screen(&mut app, &mut large()).contains("24% left"));
+    app.event(Event::UsageLimits(vec![UsageWindow {
+        provider: "Codex".into(),
+        label: "Banked resets".into(),
+        banked: Some(2),
+        expires_at: Some(crate::app::now_ms() + 3 * 86_400_000 + 60_000),
+        ..Default::default()
+    }]));
+    let text = screen(&mut app, &mut large());
+    assert!(text.contains("2 available") && text.contains("expires in 3d"));
+    assert_eq!(
+        find(&text, "Banked resets").0,
+        find(&text, "expires in 3d").0
+    );
     app.load_usage();
     app.tick();
     assert_eq!(refreshes(&commands), 1);

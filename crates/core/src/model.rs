@@ -934,4 +934,8 @@ pub struct UsageWindow {
     pub used_percent: Option<f64>,
     pub resets_at: Option<i64>,
     pub detail: String,
+    /// Set on a row of banked resets: how many are available.
+    pub banked: Option<u64>,
+    /// When the first of them expires.
+    pub expires_at: Option<i64>,
 }

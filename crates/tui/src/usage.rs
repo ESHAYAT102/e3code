@@ -2,7 +2,8 @@
 //! daily chart, totals, cost by type and a breakdown table.
 use crate::app::{Act, App, Overlay, item, now_ms};
 use crate::text::{one_line, relative_time, truncate, width};
-use e3_core::{UsageBucket, UsageSummary};
+use crate::theme::Theme;
+use e3_core::{UsageBucket, UsageSummary, UsageWindow};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -583,8 +584,10 @@ fn limits(app: &App, w: usize) -> Vec<Line<'static>> {
     let theme = &app.theme;
     let windows = match &app.usage {
         None => return vec![Line::styled("Loading…", theme.muted())],
-        // Entries without a percentage have no bar to draw.
-        Some(windows) => windows.iter().filter(|w| w.used_percent.is_some()),
+        // Entries with neither a percentage nor banked resets have nothing to draw.
+        Some(windows) => windows
+            .iter()
+            .filter(|w| w.used_percent.is_some() || w.banked.is_some()),
     };
     let bar = w.saturating_sub(36).min(60);
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -596,6 +599,10 @@ fn limits(app: &App, w: usize) -> Vec<Line<'static>> {
                 lines.push(Line::default());
             }
             lines.push(Line::styled(one_line(provider, w), theme.bold()));
+        }
+        if let Some(count) = window.banked {
+            lines.extend(banked_lines(theme, window, count, w));
+            continue;
         }
         // What is left, as the app shows it.
         let percent = 100.0 - window.used_percent.unwrap_or_default().clamp(0.0, 100.0);
@@ -636,6 +643,30 @@ fn limits(app: &App, w: usize) -> Vec<Line<'static>> {
             "No provider reports a limit yet.",
             theme.muted(),
         ));
+    }
+    lines
+}
+
+/// Banked resets and when the first of them expires.
+fn banked_lines(theme: &Theme, window: &UsageWindow, count: u64, w: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            format!("  {:<18}", one_line(&window.label, 18)),
+            theme.muted(),
+        ),
+        Span::styled(format!("{count} available"), theme.text()),
+    ])];
+    if let Some(at) = window.expires_at {
+        let left = relative_time(now_ms(), at);
+        let date = chrono::DateTime::from_timestamp_millis(at).map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%b %-d, %-I:%M %p")
+        });
+        if let Some(date) = date.filter(|_| left != "now") {
+            let text = format!("expires in {left} · {date}");
+            let text = one_line(&text, w.saturating_sub(2));
+            lines.push(Line::styled(format!("  {text}"), theme.faint()));
+        }
     }
     lines
 }

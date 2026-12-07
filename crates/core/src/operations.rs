@@ -990,8 +990,31 @@ fn add_windows(windows: &mut Vec<UsageWindow>, provider: &str, limits: &Value) {
                 .map(strval)
                 .collect::<Vec<_>>()
                 .join(", "),
+            ..UsageWindow::default()
         }
     }));
+    let credits = &limits["resetCredits"];
+    // Resets that refill different things are listed apart.
+    let options: Vec<&Value> = values(&credits["options"]).collect();
+    let banked = |label: String, credit: &Value, expires: &str| {
+        Some(UsageWindow {
+            provider: provider.to_owned(),
+            label,
+            banked: credit["availableCount"].as_u64().filter(|count| *count > 0),
+            expires_at: time(&credit[expires]),
+            ..UsageWindow::default()
+        })
+        .filter(|row| row.banked.is_some())
+    };
+    if options.is_empty() {
+        windows.extend(banked("Banked resets".into(), credits, "nextExpiresAt"));
+    } else {
+        windows.extend(
+            options
+                .into_iter()
+                .filter_map(|option| banked(string(&option["label"]), option, "expiresAt")),
+        );
+    }
     let detail = if limits["needsUsageAccess"] == true {
         Some("Usage access required")
     } else {
