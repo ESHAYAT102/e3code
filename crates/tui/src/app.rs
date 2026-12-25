@@ -429,6 +429,15 @@ struct Stowed {
     responses: Vec<ResponseRef>,
 }
 
+impl Stowed {
+    fn is_empty(&self) -> bool {
+        self.editor.is_empty()
+            && self.attachments.is_empty()
+            && self.citations.is_empty()
+            && self.responses.is_empty()
+    }
+}
+
 struct Submission {
     key: String,
     contents: Draft,
@@ -940,6 +949,7 @@ impl App {
             Event::Sidebar(sidebar) => {
                 self.sidebar = sidebar;
                 self.sidebar_loaded = true;
+                self.note_created_drafts();
                 self.open_initial();
             }
             Event::UsageLimits(windows) => self.usage = Some(windows),
@@ -965,8 +975,12 @@ impl App {
             }
             Event::Stash(stash) => self.stash = stash,
             Event::ThreadCreated { thread_id } => {
+                if self.draft_thread_id().as_ref() == Some(&thread_id) {
+                    self.move_draft(&thread_id);
+                } else {
+                    self.stow_draft();
+                }
                 self.finish_draft_thread(&thread_id);
-                self.stow_draft();
                 self.restore_draft(&thread_id);
                 self.pending = None;
                 self.selected = Some(thread_id);
@@ -1436,41 +1450,81 @@ impl App {
             self.notify(error, true);
             return;
         }
-        if self
+        let current = self.draft_key().as_deref() == Some(&key);
+        if current {
+            self.stow_draft();
+        }
+        let Some(draft) = self.drafts.get_mut(&key) else {
+            return;
+        };
+        // Whatever was added while it was being sent has not been sent.
+        if let Some(rest) = draft.editor.text().strip_prefix(&contents.text) {
+            if rest.is_empty() {
+                draft.editor = Editor::default();
+            } else {
+                draft.editor.drop_prefix(contents.text.len());
+            }
+            draft
+                .attachments
+                .retain(|a| !contents.attachments.contains(a));
+            draft.citations.retain(|c| !contents.citations.contains(c));
+            draft.responses.retain(|r| !contents.responses.contains(r));
+        }
+        let uploading = self
             .requests
             .values()
-            .any(|request| matches!(request, Request::Upload { draft, .. } if draft == &key))
-        {
-            return;
-        }
-        let unchanged = |editor: &Editor,
-                         attachments: &[Attachment],
-                         citations: &[Citation],
-                         responses: &[ResponseRef]| {
-            editor.text() == contents.text
-                && attachments == contents.attachments
-                && citations == contents.citations
-                && responses == contents.responses
-        };
-        if self.draft_key().as_deref() == Some(&key) {
-            if unchanged(
-                &self.editor,
-                &self.attachments,
-                &self.citations,
-                &self.responses,
-            ) {
-                self.clear_draft();
-            }
-        } else if self.drafts.get(&key).is_some_and(|draft| {
-            unchanged(
-                &draft.editor,
-                &draft.attachments,
-                &draft.citations,
-                &draft.responses,
-            )
-        }) {
+            .any(|request| matches!(request, Request::Upload { draft, .. } if draft == &key));
+        if draft.is_empty() && !uploading {
             self.drafts.remove(&key);
             self.pasted_images.retain(|entry| entry.0 != key);
+        }
+        if current {
+            self.restore_draft(&key);
+        }
+    }
+
+    /// The core has stopped for good, so nothing it still owed will come. Returns whether
+    /// that was news.
+    pub fn core_stopped(&mut self) -> bool {
+        if !self.connected && self.submissions.is_empty() {
+            return false;
+        }
+        self.connected = false;
+        self.connection = "stopped".into();
+        let message = if self.submissions.is_empty() {
+            "The connection to T3 Code has stopped. Restart e3code."
+        } else {
+            "The connection to T3 Code stopped while sending. Delivery is unknown."
+        };
+        self.submissions.clear();
+        self.notify(message, true);
+        true
+    }
+
+    /// Hands the new-thread draft on screen to the thread made from it, unless something
+    /// was already written there.
+    fn move_draft(&mut self, id: &str) {
+        let Some(from) = self.draft_key() else {
+            return;
+        };
+        self.stow_draft();
+        if self.drafts.get(id).is_some_and(|draft| !draft.is_empty()) {
+            return;
+        }
+        if let Some(draft) = self.drafts.remove(&from) {
+            self.drafts.insert(id.into(), draft);
+        }
+        for entry in &mut self.pasted_images {
+            if entry.0 == from {
+                entry.0 = id.into();
+            }
+        }
+        for request in self.requests.values_mut() {
+            if let Request::Upload { draft, .. } = request
+                && *draft == from
+            {
+                *draft = id.into();
+            }
         }
     }
 
@@ -1548,12 +1602,25 @@ impl App {
                 false,
             );
         }
+        let reserved = self.reserve_draft_thread();
+        if let Some(id) = &reserved
+            && self.summary(id).is_some()
+        {
+            // An earlier attempt got through although its confirmation did not.
+            self.move_draft(id);
+            self.finish_draft_thread(id);
+            self.select(id.clone());
+            return self.notify(
+                "The thread was already created. Check it before sending again.",
+                true,
+            );
+        }
         self.next_request += 1;
         let req = self.next_request;
         let draft = self.draft();
         let command = if let Some(p) = self.pending.clone() {
             let new = NewThread {
-                id: self.draft_thread_id(),
+                id: reserved,
                 project_id: p.project_id,
                 model: p.model,
                 runtime_mode: p.runtime,

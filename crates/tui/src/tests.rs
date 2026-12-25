@@ -1003,6 +1003,132 @@ fn acknowledging_an_offscreen_draft_preserves_new_edits() {
 }
 
 #[test]
+fn text_typed_while_sending_is_all_that_is_left() {
+    let (mut app, commands) = sample();
+    let note = |name: &str| Attachment {
+        name: name.into(),
+        wire: Default::default(),
+    };
+    app.paste("first");
+    app.attachments.push(note("sent.txt"));
+    app.key(KeyEvent::from(KeyCode::Enter));
+    let Ok(Command::Send { req: Some(req), .. }) = commands.try_recv() else {
+        panic!("missing submission");
+    };
+    app.paste("second");
+    app.attachments.push(note("new.txt"));
+    app.event(Event::Submission {
+        req,
+        result: Ok(()),
+    });
+    assert_eq!(app.editor.text(), "second");
+    assert_eq!(app.attachments, [note("new.txt")]);
+}
+
+#[test]
+fn a_stopped_core_releases_the_draft() {
+    let (mut app, commands) = sample();
+    app.paste("Keep this prompt");
+    app.key(KeyEvent::from(KeyCode::Enter));
+    drop(commands);
+    assert!(app.core_stopped());
+    assert!(!app.core_stopped());
+    assert_eq!(app.editor.text(), "Keep this prompt");
+    app.key(KeyEvent::from(KeyCode::Enter));
+    let (message, error, _) = app.status.clone().unwrap();
+    assert!(error && message.contains("has stopped"), "{message}");
+}
+
+/// Sends the new-thread composer and returns the request and the thread id it asked for.
+fn create(app: &mut App, commands: &Receiver<Command>) -> Option<(u64, String)> {
+    app.key(KeyEvent::from(KeyCode::Enter));
+    commands.try_iter().find_map(|command| match command {
+        Command::CreateThread {
+            req: Some(req),
+            new,
+            ..
+        } => Some((req, new.id.expect("a stable id"))),
+        _ => None,
+    })
+}
+
+#[test]
+fn an_unconfirmed_new_thread_is_not_created_twice() {
+    let (mut app, commands) = sample();
+    app.new_thread(Some("p".into()));
+    app.paste("start this");
+    let (req, id) = create(&mut app, &commands).unwrap();
+    let lost = |req| Event::Submission {
+        req,
+        result: Err("Delivery is unknown".into()),
+    };
+    app.event(lost(req));
+    let (req, again) = create(&mut app, &commands).unwrap();
+    assert_eq!(id, again);
+    app.event(lost(req));
+
+    // The first attempt did get through.
+    let listed = |id: &str| {
+        Event::Sidebar(Sidebar {
+            active: vec![thread("a", "Other", false), thread(id, "start this", false)],
+            ..Default::default()
+        })
+    };
+    app.event(listed(&id));
+    assert!(create(&mut app, &commands).is_none());
+    assert_eq!(app.selected.as_deref(), Some(id.as_str()));
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "start this");
+
+    app.new_thread(Some("p".into()));
+    assert!(app.editor.is_empty());
+    app.paste("another");
+    let (req, next) = create(&mut app, &commands).unwrap();
+    assert_ne!(id, next);
+    app.event(lost(req));
+
+    // Created and then deleted: its id is spent.
+    app.event(listed(&next));
+    app.event(listed("a2"));
+    let (_, fresh) = create(&mut app, &commands).unwrap();
+    assert_ne!(next, fresh);
+}
+
+#[test]
+fn a_follow_up_typed_during_creation_goes_to_the_new_thread() {
+    let (mut app, commands) = sample();
+    app.new_thread(Some("p".into()));
+    app.paste("start this");
+    let (req, id) = create(&mut app, &commands).unwrap();
+    app.paste("and then that");
+    app.event(Event::Submission {
+        req,
+        result: Ok(()),
+    });
+    app.event(Event::ThreadCreated {
+        thread_id: id.clone(),
+    });
+    assert_eq!(app.selected, Some(id));
+    assert_eq!(app.editor.text(), "and then that");
+    app.new_thread(Some("p".into()));
+    assert!(app.editor.is_empty());
+
+    // Somewhere else by then: what was being written there stays there.
+    app.paste("start more");
+    let (req, id) = create(&mut app, &commands).unwrap();
+    app.select("a".into());
+    app.paste("for a");
+    app.event(Event::Submission {
+        req,
+        result: Ok(()),
+    });
+    app.event(Event::ThreadCreated { thread_id: id });
+    assert!(app.editor.is_empty());
+    app.select("a".into());
+    assert_eq!(app.editor.text(), "for a");
+}
+
+#[test]
 fn the_arrows_walk_earlier_prompts_and_return_to_the_draft() {
     let (mut app, _commands) = sample();
     app.editor.set("unsent");

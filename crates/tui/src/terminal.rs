@@ -37,6 +37,8 @@ pub struct Pane {
     lists: HashMap<String, Vec<TerminalSummary>>,
     /// Thread ids set aside for new-thread composers, by project.
     drafts: HashMap<String, String>,
+    /// Those of `drafts` that the server has listed as threads.
+    created: HashSet<String>,
     attached: Option<Attached>,
     /// A command waiting for its thread's shell to be ready.
     queued: Option<(String, String)>,
@@ -142,6 +144,37 @@ impl App {
 
     pub fn finish_draft_thread(&mut self, id: &str) {
         self.terminal.drafts.retain(|_, draft| draft != id);
+        self.terminal.created.remove(id);
+    }
+
+    /// The id for the thread about to be created. Trying again uses the same one, so the
+    /// server refuses to create a second thread if the first attempt did get through.
+    pub fn reserve_draft_thread(&mut self) -> Option<String> {
+        let project = self.pending.as_ref()?.project_id.clone();
+        if let Some(id) = self.draft_thread_id()
+            && self.terminal.created.contains(&id)
+            && self.summary(&id).is_none()
+        {
+            // Created, then deleted or archived: the id can never be used again.
+            self.finish_draft_thread(&id);
+        }
+        let id = self
+            .terminal
+            .drafts
+            .entry(project)
+            .or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        Some(id.clone())
+    }
+
+    pub fn note_created_drafts(&mut self) {
+        let created: Vec<String> = self
+            .terminal
+            .drafts
+            .values()
+            .filter(|id| self.threads().any(|thread| thread.id == **id))
+            .cloned()
+            .collect();
+        self.terminal.created.extend(created);
     }
 
     pub fn terminal_open(&self) -> bool {

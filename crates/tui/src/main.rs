@@ -34,6 +34,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const HELP: &str = "e3code: T3 Code in your terminal
@@ -204,8 +205,15 @@ fn run(client: e3_core::Client, mut herdr: Option<herdr::Herdr>) -> std::io::Res
     let mut status = String::new();
     let mut last_draw = Instant::now();
     while !app.quit {
-        while let Ok(message) = client.events.try_recv() {
-            app.event(message);
+        loop {
+            match client.events.try_recv() {
+                Ok(message) => app.event(message),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    dirty |= app.core_stopped();
+                    break;
+                }
+            }
             dirty = true;
         }
         while let Ok(clip) = clips.try_recv() {
