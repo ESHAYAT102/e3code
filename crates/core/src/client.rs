@@ -209,6 +209,7 @@ impl Engine {
                         self.emit(Event::Notice { error:true, message:"The connection closed while an operation was in progress. Its outcome may be unknown.".into() });
                     }
                 }
+                self.reject_queued_submissions();
                 self.titles.clear();
                 match result {
                     Online::Closed => return,
@@ -273,6 +274,20 @@ impl Engine {
                         backoff = Duration::from_secs((backoff.as_secs() * 2).clamp(1, 20));
                     }
                 }
+            }
+        }
+    }
+
+    /// Messages that never left the queue were certainly not sent. Keeping them would hold
+    /// their drafts for as long as the server is away, and could deliver them to another one.
+    fn reject_queued_submissions(&mut self) {
+        for command in std::mem::take(&mut self.queued) {
+            match command.submission_request() {
+                Some(req) => self.emit(Event::Submission {
+                    req,
+                    result: Err("The connection closed before the message was sent".into()),
+                }),
+                None => self.queued.push_back(command),
             }
         }
     }
@@ -981,4 +996,60 @@ fn read_only(query: &Query) -> bool {
             | Query::GitAction { .. }
             | Query::UpdateSettings(_)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disconnect_answers_queued_messages_and_keeps_other_work() {
+        let (_commands, receive) = mpsc::channel();
+        let (events, emitted) = mpsc::channel();
+        let mut engine = Engine {
+            commands: receive,
+            terminals: Terminals::new(events.clone()),
+            events,
+            shell: Shell::default(),
+            detail: Detail::default(),
+            selected: None,
+            detail_error: None,
+            provider_list: Arc::new(Value::Null),
+            usage_sources: Value::Null,
+            stash: Vec::new(),
+            generation: INITIAL_THREAD_STREAM,
+            shell_dirty: false,
+            detail_dirty: false,
+            next_sidebar_at: None,
+            queued: VecDeque::new(),
+            visits: JoinSet::new(),
+            reads: JoinSet::new(),
+            read_requests: HashSet::new(),
+            mutation: None,
+            submission_request: None,
+            titles: HashMap::new(),
+        };
+        let send = |req| Command::Send {
+            req: Some(req),
+            thread_id: "a".into(),
+            draft: Draft::default(),
+            mode: SendMode::Auto,
+        };
+        engine
+            .queued
+            .extend([send(1), Command::LoadEarlier, send(2)]);
+        engine.reject_queued_submissions();
+        let answers: Vec<_> = emitted
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Submission { req, result } => Some((req, result.is_err())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, [(1, true), (2, true)]);
+        assert!(matches!(
+            engine.queued.make_contiguous(),
+            [Command::LoadEarlier]
+        ));
+    }
 }

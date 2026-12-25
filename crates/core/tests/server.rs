@@ -63,6 +63,13 @@ fn receive<T>(client: &Client, expected: &str, mut filter: impl FnMut(Event) -> 
     }
 }
 
+fn submission(client: &Client, wanted: u64) -> Result<(), String> {
+    receive(client, "submission result", |event| match event {
+        Event::Submission { req, result } if req == wanted => Some(result),
+        _ => None,
+    })
+}
+
 fn query(client: &Client, query: Query) -> Reply {
     client
         .commands
@@ -281,6 +288,24 @@ fn isolated_server_round_trip() {
         _ => None,
     });
     assert_eq!(id, draft_id);
+    // Trying again with the same id must not create a second thread.
+    client
+        .commands
+        .send(Command::CreateThread {
+            req: Some(77),
+            new: NewThread {
+                id: Some(draft_id.clone()),
+                project_id: project_id.clone(),
+                model: model.clone(),
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                plan_mode: false,
+                branch: None,
+                new_worktree: false,
+            },
+            first: None,
+        })
+        .unwrap();
+    submission(&client, 77).expect_err("a repeated id is refused");
     sidebar(&local, "same thread through local discovery", |s| {
         s.active.iter().any(|row| row.id == id)
     });
@@ -1180,4 +1205,121 @@ fn two_isolated_machines_share_one_client() {
     sidebar(&client, "its threads leaving", |s| {
         s.active.iter().all(|t| t.id != id)
     });
+}
+
+#[test]
+#[ignore = "requires the T3 Code CLI and an available loopback port"]
+fn every_submission_is_answered_when_the_server_stops() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let data = tempfile::tempdir().unwrap();
+    let credential = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(credential.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let t3 = std::env::var_os("E3_TEST_T3").unwrap_or_else(|| "t3".into());
+    let base = data.path().to_str().unwrap();
+    let server = Server::start(&t3, base, port);
+    let runtime = data.path().join("userdata/server-runtime.json");
+    let until = Instant::now() + Duration::from_secs(30);
+    while !runtime.exists() {
+        assert!(Instant::now() < until, "Isolated server failed to start");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let client = connect_hub(
+        Options {
+            url: Some(format!("http://127.0.0.1:{port}")),
+            pair: Some(pairing_code(&t3, base)),
+            directory: Some(credential.path().to_path_buf()),
+            base_dir: Some(data.path().to_path_buf()),
+            ..Options::default()
+        },
+        |_| {},
+    )
+    .expect("pair isolated server");
+    let providers = receive(&client, "providers", |event| match event {
+        Event::Providers(providers) if providers.iter().any(|p| !p.models.is_empty()) => {
+            Some(providers)
+        }
+        _ => None,
+    });
+    let provider = providers.iter().find(|p| !p.models.is_empty()).unwrap();
+    let cwd = workspace.path().to_str().unwrap().to_owned();
+    client
+        .commands
+        .send(Command::AddProject { path: cwd.clone() })
+        .unwrap();
+    let project_id = receive(&client, "new project", |event| match event {
+        Event::Projects(projects) => projects.into_iter().find(|p| p.root == cwd).map(|p| p.id),
+        _ => None,
+    });
+    let id = uuid::Uuid::new_v4().to_string();
+    let create = |req, thread: &str| {
+        let draft = Draft {
+            text: "hello".into(),
+            ..Draft::default()
+        };
+        client
+            .commands
+            .send(Command::CreateThread {
+                req: Some(req),
+                new: NewThread {
+                    id: Some(thread.into()),
+                    project_id: project_id.clone(),
+                    model: ModelSelection {
+                        instance_id: provider.instance_id.clone(),
+                        model: provider.models[0].slug.clone(),
+                        ..ModelSelection::default()
+                    },
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    plan_mode: false,
+                    branch: None,
+                    new_worktree: false,
+                },
+                first: Some(draft),
+            })
+            .unwrap();
+    };
+    let send = |req| {
+        client
+            .commands
+            .send(Command::Send {
+                req: Some(req),
+                thread_id: id.clone(),
+                draft: Draft {
+                    text: "more".into(),
+                    ..Draft::default()
+                },
+                mode: SendMode::Queue,
+            })
+            .unwrap();
+    };
+    create(1, &id);
+    submission(&client, 1).expect("the thread and its first message are accepted");
+    create(2, &id);
+    submission(&client, 2).expect_err("a repeated id is refused");
+    send(3);
+    submission(&client, 3).expect("a message is accepted");
+
+    // One can be in progress, the rest wait behind it.
+    for req in 10..20 {
+        send(req);
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    drop(server);
+    std::thread::sleep(Duration::from_millis(200));
+    send(20);
+    let mut answered = Vec::new();
+    let until = Instant::now() + Duration::from_secs(10);
+    while let Ok(event) = client
+        .events
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
+    {
+        if let Event::Submission { req, result } = event {
+            assert!(req < 20 || result.is_err());
+            answered.push(req);
+        }
+    }
+    answered.sort();
+    assert_eq!(answered, (10..=20).collect::<Vec<_>>());
 }
