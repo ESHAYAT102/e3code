@@ -95,6 +95,10 @@ pub enum Event {
         req: u64,
         result: Result<Reply, String>,
     },
+    Submission {
+        req: u64,
+        result: Result<(), String>,
+    },
     /// Progress or failure of a command without a reply.
     Notice {
         error: bool,
@@ -484,7 +488,7 @@ pub struct ForkPoint {
 }
 
 /// "Reply to this response": the context the app attaches to the next message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResponseRef {
     pub thread_id: String,
     pub message_id: String,
@@ -560,7 +564,7 @@ pub enum Segment {
     Chip(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Citation {
     pub thread_id: String,
     pub message_id: String,
@@ -625,7 +629,7 @@ pub struct Checkpoint {
 }
 
 /// A local file already uploaded to the server.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
     pub name: String,
     /// The server's attachment reference, passed back verbatim on send.
@@ -749,10 +753,12 @@ pub enum Command {
     LoadEarlier,
     /// Creates a thread, selects it, emits `ThreadCreated`, then sends `first`.
     CreateThread {
+        req: Option<u64>,
         new: NewThread,
         first: Option<Draft>,
     },
     Send {
+        req: Option<u64>,
         thread_id: String,
         draft: Draft,
         mode: SendMode,
@@ -788,6 +794,15 @@ pub enum Command {
         query: Query,
     },
     Reconnect,
+}
+
+impl Command {
+    pub(crate) fn submission_request(&self) -> Option<u64> {
+        match self {
+            Self::Send { req, .. } | Self::CreateThread { req, .. } => *req,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

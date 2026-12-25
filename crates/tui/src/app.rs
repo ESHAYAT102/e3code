@@ -429,6 +429,11 @@ struct Stowed {
     responses: Vec<ResponseRef>,
 }
 
+struct Submission {
+    key: String,
+    contents: Draft,
+}
+
 /// Where the composer is in the thread's earlier prompts.
 struct Recalled {
     index: usize,
@@ -483,6 +488,7 @@ pub struct App {
     /// Responses being replied to.
     pub responses: Vec<ResponseRef>,
     drafts: HashMap<String, Stowed>,
+    submissions: HashMap<u64, Submission>,
     pub completion: Option<Completion>,
     dismissed_completion: String,
 
@@ -571,6 +577,7 @@ impl App {
             citations: Vec::new(),
             responses: Vec::new(),
             drafts: HashMap::new(),
+            submissions: HashMap::new(),
             completion: None,
             dismissed_completion: String::new(),
             overlays: Vec::new(),
@@ -958,10 +965,14 @@ impl App {
             }
             Event::Stash(stash) => self.stash = stash,
             Event::ThreadCreated { thread_id } => {
+                self.finish_draft_thread(&thread_id);
+                self.stow_draft();
+                self.restore_draft(&thread_id);
                 self.pending = None;
                 self.selected = Some(thread_id);
                 self.scroll = 0;
             }
+            Event::Submission { req, result } => self.submission_finished(req, result),
             Event::Notice { error, message } => self.notify(message, error),
             Event::Reply { req, result } => {
                 if let Some(request) = self.requests.remove(&req) {
@@ -1417,6 +1428,52 @@ impl App {
         self.completion = None;
     }
 
+    fn submission_finished(&mut self, req: u64, result: Result<(), String>) {
+        let Some(Submission { key, contents }) = self.submissions.remove(&req) else {
+            return;
+        };
+        if let Err(error) = result {
+            self.notify(error, true);
+            return;
+        }
+        if self
+            .requests
+            .values()
+            .any(|request| matches!(request, Request::Upload { draft, .. } if draft == &key))
+        {
+            return;
+        }
+        let unchanged = |editor: &Editor,
+                         attachments: &[Attachment],
+                         citations: &[Citation],
+                         responses: &[ResponseRef]| {
+            editor.text() == contents.text
+                && attachments == contents.attachments
+                && citations == contents.citations
+                && responses == contents.responses
+        };
+        if self.draft_key().as_deref() == Some(&key) {
+            if unchanged(
+                &self.editor,
+                &self.attachments,
+                &self.citations,
+                &self.responses,
+            ) {
+                self.clear_draft();
+            }
+        } else if self.drafts.get(&key).is_some_and(|draft| {
+            unchanged(
+                &draft.editor,
+                &draft.attachments,
+                &draft.citations,
+                &draft.responses,
+            )
+        }) {
+            self.drafts.remove(&key);
+            self.pasted_images.retain(|entry| entry.0 != key);
+        }
+    }
+
     /// The unanswered question, if the agent is waiting for one.
     pub fn question(&self) -> Option<(&QuestionRequest, &Question)> {
         let request = self.view()?.questions.first()?;
@@ -1478,8 +1535,23 @@ impl App {
         if !self.has_draft() {
             return;
         }
+        let Some(key) = self.draft_key() else {
+            return self.notify("Add a project first: ctrl+k → Add project.", true);
+        };
+        if self
+            .submissions
+            .values()
+            .any(|submission| submission.key == key)
+        {
+            return self.notify(
+                "Waiting for the server to acknowledge the submission.",
+                false,
+            );
+        }
+        self.next_request += 1;
+        let req = self.next_request;
         let draft = self.draft();
-        if let Some(p) = self.pending.clone() {
+        let command = if let Some(p) = self.pending.clone() {
             let new = NewThread {
                 id: self.draft_thread_id(),
                 project_id: p.project_id,
@@ -1489,10 +1561,11 @@ impl App {
                 branch: None,
                 new_worktree: p.worktree,
             };
-            self.send(Command::CreateThread {
+            Command::CreateThread {
+                req: Some(req),
                 new,
                 first: Some(draft),
-            });
+            }
         } else if let Some(thread_id) = self.selected.clone() {
             // While the agent works, enter queues; there is nothing to steer when it is idle.
             let mode = match mode {
@@ -1500,15 +1573,30 @@ impl App {
                 SendMode::Steer if !self.busy() => SendMode::Auto,
                 mode => mode,
             };
-            self.send(Command::Send {
+            Command::Send {
+                req: Some(req),
                 thread_id,
                 draft,
                 mode,
-            });
+            }
         } else {
-            return self.notify("Add a project first: ctrl+k → Add project.", true);
+            return;
+        };
+        if self.commands.send(command).is_err() {
+            return self.notify("The connection to T3 Code has stopped.", true);
         }
-        self.clear_draft();
+        self.submissions.insert(
+            req,
+            Submission {
+                key,
+                contents: Draft {
+                    text: self.editor.text().into(),
+                    attachments: self.attachments.clone(),
+                    citations: self.citations.clone(),
+                    responses: self.responses.clone(),
+                },
+            },
+        );
         self.scroll = 0;
     }
 

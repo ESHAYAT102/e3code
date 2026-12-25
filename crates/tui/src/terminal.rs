@@ -135,9 +135,13 @@ impl App {
     }
 
     /// The id a new thread must be created with to keep the terminal opened for it.
-    pub fn draft_thread_id(&mut self) -> Option<String> {
+    pub fn draft_thread_id(&self) -> Option<String> {
         let project = &self.pending.as_ref()?.project_id;
-        self.terminal.drafts.remove(project)
+        self.terminal.drafts.get(project).cloned()
+    }
+
+    pub fn finish_draft_thread(&mut self, id: &str) {
+        self.terminal.drafts.retain(|_, draft| draft != id);
     }
 
     pub fn terminal_open(&self) -> bool {

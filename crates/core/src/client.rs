@@ -102,6 +102,7 @@ struct Engine {
     reads: JoinSet<Completion>,
     read_requests: HashSet<u64>,
     mutation: Option<JoinHandle<Completion>>,
+    submission_request: Option<u64>,
     titles: HashMap<String, String>,
     terminals: Terminals,
 }
@@ -139,6 +140,7 @@ impl Engine {
             reads: JoinSet::new(),
             read_requests: HashSet::new(),
             mutation: None,
+            submission_request: None,
             titles: HashMap::new(),
         }
     }
@@ -201,7 +203,11 @@ impl Engine {
                     // The socket owns the outstanding oneshots and dropping it resolves in-flight RPCs.
                     // HTTP operations can outlive the socket, so surface an unknown outcome promptly.
                     mutation.abort();
-                    self.emit(Event::Notice { error:true, message:"The connection closed while an operation was in progress. Its outcome may be unknown.".into() });
+                    if let Some(req) = self.submission_request.take() {
+                        self.emit(Event::Submission { req, result: Err("The connection closed while sending. Delivery is unknown; check the thread before resending.".into()) });
+                    } else {
+                        self.emit(Event::Notice { error:true, message:"The connection closed while an operation was in progress. Its outcome may be unknown.".into() });
+                    }
                 }
                 self.titles.clear();
                 match result {
@@ -272,6 +278,13 @@ impl Engine {
     }
 
     fn offline_command(&mut self, command: Command, auth: &Auth) {
+        if let Some(req) = command.submission_request() {
+            self.emit(Event::Submission {
+                req,
+                result: Err("The server is disconnected".into()),
+            });
+            return;
+        }
         match command {
             Command::StashPush(_) | Command::StashRemove(_) => self.stash_command(command, auth),
             Command::SelectThread(id) => {
@@ -380,6 +393,18 @@ impl Engine {
                 }
                 result = async { self.mutation.as_mut().unwrap().await }, if self.mutation.is_some() => {
                     self.mutation = None;
+                    if let Some(req) = self.submission_request.take() {
+                        let submission = match &result {
+                            Ok(Completion::Created(result)) => result.as_ref().map(|_| ()).map_err(Clone::clone),
+                            Ok(Completion::Notice(result)) => result.clone(),
+                            _ => Err("Sending stopped unexpectedly. Delivery is unknown; check the thread before resending.".into()),
+                        };
+                        let success = submission.is_ok();
+                        self.emit(Event::Submission { req, result: submission });
+                        if !success {
+                            continue;
+                        }
+                    }
                     if let Ok(completion) = result { self.complete(completion, rpc).await; }
                 }
                 _ = self.visits.join_next(), if !self.visits.is_empty() => {}
@@ -498,6 +523,7 @@ impl Engine {
     }
 
     fn start_mutation(&mut self, command: Command, rpc: Rpc, auth: Arc<Auth>) {
+        let submission_request = command.submission_request();
         let active_run = |id: &str| {
             self.shell
                 .threads
@@ -515,6 +541,7 @@ impl Engine {
                 thread_id,
                 draft,
                 mode,
+                ..
             } => {
                 let subagents = self.detail.reply_subagents(&draft, &self.shell);
                 tokio::spawn(async move {
@@ -572,7 +599,7 @@ impl Engine {
                     )
                 })
             }
-            Command::CreateThread { new, first } => {
+            Command::CreateThread { new, first, .. } => {
                 let root = self
                     .shell
                     .projects
@@ -671,6 +698,7 @@ impl Engine {
             _ => return,
         };
         self.mutation = Some(job);
+        self.submission_request = submission_request;
     }
 
     async fn complete(&mut self, completion: Completion, rpc: &Rpc) {

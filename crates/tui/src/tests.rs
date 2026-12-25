@@ -924,13 +924,82 @@ fn enter_queues_and_control_enter_sends_to_a_busy_agent() {
     let mut sent = |modifiers| {
         app.editor.set("hello");
         app.key(KeyEvent::new(KeyCode::Enter, modifiers));
-        commands.try_iter().find_map(|c| match c {
-            Command::Send { mode, .. } => Some(mode),
+        let (req, mode) = commands.try_iter().find_map(|c| match c {
+            Command::Send {
+                req: Some(req),
+                mode,
+                ..
+            } => Some((req, mode)),
             _ => None,
-        })
+        })?;
+        app.event(Event::Submission {
+            req,
+            result: Ok(()),
+        });
+        Some(mode)
     };
     assert_eq!(sent(KeyModifiers::NONE), Some(SendMode::Queue));
     assert_eq!(sent(KeyModifiers::CONTROL), Some(SendMode::Steer));
+}
+
+#[test]
+fn rejected_submission_preserves_the_draft_and_can_be_retried() {
+    let (mut app, commands) = sample();
+    app.paste("Keep this prompt");
+    app.attachments.push(Attachment {
+        name: "notes.txt".into(),
+        wire: Default::default(),
+    });
+    app.key(KeyEvent::from(KeyCode::Enter));
+    let Ok(Command::Send { req: Some(req), .. }) = commands.try_recv() else {
+        panic!("missing first submission");
+    };
+    assert_eq!(app.editor.text(), "Keep this prompt");
+    app.key(KeyEvent::from(KeyCode::Enter));
+    assert!(commands.try_recv().is_err());
+
+    app.event(Event::Submission {
+        req,
+        result: Err("The server is disconnected".into()),
+    });
+    assert_eq!(app.editor.text(), "Keep this prompt");
+    assert_eq!(app.attachments.len(), 1);
+    app.key(KeyEvent::from(KeyCode::Enter));
+    let Ok(Command::Send {
+        req: Some(retry),
+        draft,
+        ..
+    }) = commands.try_recv()
+    else {
+        panic!("missing retry");
+    };
+    assert_eq!(draft.attachments.len(), 1);
+    app.event(Event::Submission {
+        req: retry,
+        result: Ok(()),
+    });
+    assert!(app.editor.is_empty());
+    assert!(app.attachments.is_empty());
+}
+
+#[test]
+fn acknowledging_an_offscreen_draft_preserves_new_edits() {
+    let (mut app, commands) = sample();
+    app.paste("first draft");
+    app.key(KeyEvent::from(KeyCode::Enter));
+    let Ok(Command::Send { req: Some(req), .. }) = commands.try_recv() else {
+        panic!("missing submission");
+    };
+    app.editor.set("a new edit");
+    app.select("s".into());
+    app.paste("another thread");
+    app.event(Event::Submission {
+        req,
+        result: Ok(()),
+    });
+    assert_eq!(app.editor.text(), "another thread");
+    app.select("a".into());
+    assert_eq!(app.editor.text(), "a new edit");
 }
 
 #[test]

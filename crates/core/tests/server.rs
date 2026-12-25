@@ -263,6 +263,7 @@ fn isolated_server_round_trip() {
     client
         .commands
         .send(Command::CreateThread {
+            req: None,
             new: NewThread {
                 id: Some(draft_id.clone()),
                 project_id: project_id.clone(),
@@ -465,6 +466,7 @@ fn isolated_server_round_trip() {
     client
         .commands
         .send(Command::Send {
+            req: None,
             thread_id: id.clone(),
             draft: Draft {
                 text: "hold for approval".into(),
@@ -496,6 +498,7 @@ fn isolated_server_round_trip() {
     client
         .commands
         .send(Command::Send {
+            req: None,
             thread_id: id.clone(),
             draft: Draft {
                 text: format!("queued [{name}] fixture message"),
@@ -625,6 +628,7 @@ fn isolated_server_round_trip() {
     client
         .commands
         .send(Command::Send {
+            req: None,
             thread_id: id.clone(),
             draft: Draft {
                 text: "Reply to the quote".into(),
@@ -1140,6 +1144,7 @@ fn two_isolated_machines_share_one_client() {
     client
         .commands
         .send(Command::CreateThread {
+            req: None,
             new: NewThread {
                 id: None,
                 project_id: project.id.clone(),

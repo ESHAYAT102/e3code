@@ -556,12 +556,28 @@ impl Hub {
 
     fn forward(&self, key: &str, command: Command) {
         let machine = &self.machines[self.index(key)];
+        let submission_request = command.submission_request();
+        let message = || format!("{} is not connected", machine.name());
         match &machine.client {
             Some(client) => {
-                let _ = client.commands.send(command);
+                if client.commands.send(command).is_err()
+                    && let Some(req) = submission_request
+                {
+                    self.emit(Event::Submission {
+                        req,
+                        result: Err(message()),
+                    });
+                }
             }
             None => {
-                let message = format!("{} is not connected", machine.name());
+                let message = message();
+                if let Some(req) = submission_request {
+                    self.emit(Event::Submission {
+                        req,
+                        result: Err(message),
+                    });
+                    return;
+                }
                 match command {
                     Command::Query { req, .. } | Command::Upload { req, .. } => {
                         self.emit(Event::Reply {
