@@ -85,6 +85,12 @@ impl Editor {
         self.text.insert_str(self.cursor, &value);
         self.cursor += value.len();
     }
+    /// Drops the first `len` bytes, leaving the cursor where it was in the rest.
+    pub fn drop_prefix(&mut self, len: usize) {
+        self.checkpoint();
+        self.text.drain(..len);
+        self.cursor = self.cursor.saturating_sub(len);
+    }
     /// Puts an inline token at the cursor.
     pub fn insert_atom(&mut self, atom: String) {
         self.insert(&atom);

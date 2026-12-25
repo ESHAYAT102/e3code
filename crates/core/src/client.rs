@@ -102,6 +102,7 @@ struct Engine {
     reads: JoinSet<Completion>,
     read_requests: HashSet<u64>,
     mutation: Option<JoinHandle<Completion>>,
+    submission_request: Option<u64>,
     titles: HashMap<String, String>,
     terminals: Terminals,
 }
@@ -139,6 +140,7 @@ impl Engine {
             reads: JoinSet::new(),
             read_requests: HashSet::new(),
             mutation: None,
+            submission_request: None,
             titles: HashMap::new(),
         }
     }
@@ -201,8 +203,13 @@ impl Engine {
                     // The socket owns the outstanding oneshots and dropping it resolves in-flight RPCs.
                     // HTTP operations can outlive the socket, so surface an unknown outcome promptly.
                     mutation.abort();
-                    self.emit(Event::Notice { error:true, message:"The connection closed while an operation was in progress. Its outcome may be unknown.".into() });
+                    if let Some(req) = self.submission_request.take() {
+                        self.emit(Event::Submission { req, result: Err("The connection closed while sending. Delivery is unknown; check the thread before resending.".into()) });
+                    } else {
+                        self.emit(Event::Notice { error:true, message:"The connection closed while an operation was in progress. Its outcome may be unknown.".into() });
+                    }
                 }
+                self.reject_queued_submissions();
                 self.titles.clear();
                 match result {
                     Online::Closed => return,
@@ -271,7 +278,28 @@ impl Engine {
         }
     }
 
+    /// Messages that never left the queue were certainly not sent. Keeping them would hold
+    /// their drafts for as long as the server is away, and could deliver them to another one.
+    fn reject_queued_submissions(&mut self) {
+        for command in std::mem::take(&mut self.queued) {
+            match command.submission_request() {
+                Some(req) => self.emit(Event::Submission {
+                    req,
+                    result: Err("The connection closed before the message was sent".into()),
+                }),
+                None => self.queued.push_back(command),
+            }
+        }
+    }
+
     fn offline_command(&mut self, command: Command, auth: &Auth) {
+        if let Some(req) = command.submission_request() {
+            self.emit(Event::Submission {
+                req,
+                result: Err("The server is disconnected".into()),
+            });
+            return;
+        }
         match command {
             Command::StashPush(_) | Command::StashRemove(_) => self.stash_command(command, auth),
             Command::SelectThread(id) => {
@@ -380,6 +408,18 @@ impl Engine {
                 }
                 result = async { self.mutation.as_mut().unwrap().await }, if self.mutation.is_some() => {
                     self.mutation = None;
+                    if let Some(req) = self.submission_request.take() {
+                        let submission = match &result {
+                            Ok(Completion::Created(result)) => result.as_ref().map(|_| ()).map_err(Clone::clone),
+                            Ok(Completion::Notice(result)) => result.clone(),
+                            _ => Err("Sending stopped unexpectedly. Delivery is unknown; check the thread before resending.".into()),
+                        };
+                        let success = submission.is_ok();
+                        self.emit(Event::Submission { req, result: submission });
+                        if !success {
+                            continue;
+                        }
+                    }
                     if let Ok(completion) = result { self.complete(completion, rpc).await; }
                 }
                 _ = self.visits.join_next(), if !self.visits.is_empty() => {}
@@ -498,6 +538,7 @@ impl Engine {
     }
 
     fn start_mutation(&mut self, command: Command, rpc: Rpc, auth: Arc<Auth>) {
+        let submission_request = command.submission_request();
         let active_run = |id: &str| {
             self.shell
                 .threads
@@ -515,6 +556,7 @@ impl Engine {
                 thread_id,
                 draft,
                 mode,
+                ..
             } => {
                 let subagents = self.detail.reply_subagents(&draft, &self.shell);
                 tokio::spawn(async move {
@@ -572,7 +614,7 @@ impl Engine {
                     )
                 })
             }
-            Command::CreateThread { new, first } => {
+            Command::CreateThread { new, first, .. } => {
                 let root = self
                     .shell
                     .projects
@@ -671,6 +713,7 @@ impl Engine {
             _ => return,
         };
         self.mutation = Some(job);
+        self.submission_request = submission_request;
     }
 
     async fn complete(&mut self, completion: Completion, rpc: &Rpc) {
@@ -953,4 +996,60 @@ fn read_only(query: &Query) -> bool {
             | Query::GitAction { .. }
             | Query::UpdateSettings(_)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disconnect_answers_queued_messages_and_keeps_other_work() {
+        let (_commands, receive) = mpsc::channel();
+        let (events, emitted) = mpsc::channel();
+        let mut engine = Engine {
+            commands: receive,
+            terminals: Terminals::new(events.clone()),
+            events,
+            shell: Shell::default(),
+            detail: Detail::default(),
+            selected: None,
+            detail_error: None,
+            provider_list: Arc::new(Value::Null),
+            usage_sources: Value::Null,
+            stash: Vec::new(),
+            generation: INITIAL_THREAD_STREAM,
+            shell_dirty: false,
+            detail_dirty: false,
+            next_sidebar_at: None,
+            queued: VecDeque::new(),
+            visits: JoinSet::new(),
+            reads: JoinSet::new(),
+            read_requests: HashSet::new(),
+            mutation: None,
+            submission_request: None,
+            titles: HashMap::new(),
+        };
+        let send = |req| Command::Send {
+            req: Some(req),
+            thread_id: "a".into(),
+            draft: Draft::default(),
+            mode: SendMode::Auto,
+        };
+        engine
+            .queued
+            .extend([send(1), Command::LoadEarlier, send(2)]);
+        engine.reject_queued_submissions();
+        let answers: Vec<_> = emitted
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Submission { req, result } => Some((req, result.is_err())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, [(1, true), (2, true)]);
+        assert!(matches!(
+            engine.queued.make_contiguous(),
+            [Command::LoadEarlier]
+        ));
+    }
 }

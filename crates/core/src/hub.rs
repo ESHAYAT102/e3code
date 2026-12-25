@@ -89,6 +89,8 @@ struct Hub {
     machines: Vec<Machine>,
     /// Threads known only from having been created or drafted here.
     owners: HashMap<String, String>,
+    /// The machine each unanswered submission went to.
+    submissions: HashMap<u64, String>,
     focus: String,
     selected: String,
     base: Options,
@@ -116,6 +118,7 @@ pub fn connect_hub(
             ..Default::default()
         }],
         owners: HashMap::new(),
+        submissions: HashMap::new(),
         focus: PRIMARY.into(),
         selected: PRIMARY.into(),
         base: Options {
@@ -378,6 +381,7 @@ impl Hub {
                         machine.client = None;
                         machine.connected = false;
                         machine.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                        self.abandon_submissions(&key);
                         self.environments();
                         break;
                     }
@@ -480,6 +484,10 @@ impl Hub {
                 self.select(key);
                 self.emit(Event::ThreadCreated { thread_id });
             }
+            Event::Submission { req, result } => {
+                self.submissions.remove(&req);
+                self.emit(Event::Submission { req, result });
+            }
             Event::Notice { error, message } => {
                 let message = match &self.machines[i] {
                     m if m.key == PRIMARY => message,
@@ -554,14 +562,51 @@ impl Hub {
         }
     }
 
-    fn forward(&self, key: &str, command: Command) {
+    /// Answers for a machine that no longer can.
+    fn abandon_submissions(&mut self, key: &str) {
+        let lost: Vec<u64> = self
+            .submissions
+            .iter()
+            .filter(|(_, machine)| *machine == key)
+            .map(|(req, _)| *req)
+            .collect();
+        for req in lost {
+            self.submissions.remove(&req);
+            self.emit(Event::Submission {
+                req,
+                result: Err("The machine went away while sending. Delivery is unknown; check the thread before resending.".into()),
+            });
+        }
+    }
+
+    fn forward(&mut self, key: &str, command: Command) {
         let machine = &self.machines[self.index(key)];
+        let submission_request = command.submission_request();
+        let message = || format!("{} is not connected", machine.name());
         match &machine.client {
             Some(client) => {
-                let _ = client.commands.send(command);
+                let sent = client.commands.send(command).is_ok();
+                if let Some(req) = submission_request {
+                    if sent {
+                        let machine = machine.key.clone();
+                        self.submissions.insert(req, machine);
+                    } else {
+                        self.emit(Event::Submission {
+                            req,
+                            result: Err(message()),
+                        });
+                    }
+                }
             }
             None => {
-                let message = format!("{} is not connected", machine.name());
+                let message = message();
+                if let Some(req) = submission_request {
+                    self.emit(Event::Submission {
+                        req,
+                        result: Err(message),
+                    });
+                    return;
+                }
                 match command {
                     Command::Query { req, .. } | Command::Upload { req, .. } => {
                         self.emit(Event::Reply {
@@ -694,6 +739,7 @@ impl Hub {
         }
         let name = self.machines.remove(i).name();
         self.owners.retain(|_, owner| owner != key);
+        self.abandon_submissions(key);
         if self.selected == key {
             self.selected = PRIMARY.into();
         }
@@ -738,6 +784,69 @@ fn merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_submission_is_answered_when_its_machine_goes_away() {
+        let (events, emitted) = mpsc::channel();
+        let machine = |key: &str| {
+            let (commands, receive) = mpsc::channel();
+            let (emit, events) = mpsc::channel();
+            let machine = Machine {
+                key: key.into(),
+                client: Some(Client { commands, events }),
+                ..Default::default()
+            };
+            (machine, receive, emit)
+        };
+        let (primary, _primary_commands, _primary_events) = machine(PRIMARY);
+        let (stopped, _stopped_commands, stopped_events) = machine("stopped");
+        let (removed, _removed_commands, _removed_events) = machine("removed");
+        let mut hub = Hub {
+            events,
+            machines: vec![primary, stopped, removed],
+            owners: [("a", PRIMARY), ("b", "stopped"), ("c", "removed")]
+                .map(|(thread, key)| (thread.into(), key.into()))
+                .into(),
+            submissions: HashMap::new(),
+            focus: PRIMARY.into(),
+            selected: PRIMARY.into(),
+            base: Options::default(),
+            file: None,
+        };
+        for (req, thread) in [(1, "a"), (2, "b"), (3, "b"), (4, "c")] {
+            hub.command(Command::Send {
+                req: Some(req),
+                thread_id: thread.into(),
+                draft: Draft::default(),
+                mode: SendMode::Auto,
+            });
+        }
+        let answers = || {
+            let mut answers: Vec<_> = emitted
+                .try_iter()
+                .filter_map(|event| match event {
+                    Event::Submission { req, result } => Some((req, result.is_ok())),
+                    _ => None,
+                })
+                .collect();
+            answers.sort();
+            answers
+        };
+        assert!(answers().is_empty());
+        // An answer that arrived before the engine stopped is not given twice.
+        stopped_events
+            .send(Event::Submission {
+                req: 2,
+                result: Ok(()),
+            })
+            .unwrap();
+        drop(stopped_events);
+        assert!(hub.receive());
+        assert_eq!(answers(), [(2, true), (3, false)]);
+        hub.command(Command::RemoveEnvironment("removed".into()));
+        assert_eq!(answers(), [(4, false)]);
+        assert_eq!(hub.submissions.len(), 1);
+    }
 
     #[test]
     fn links_are_taken_apart_and_open_http_is_refused() {
